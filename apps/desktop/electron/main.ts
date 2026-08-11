@@ -239,7 +239,12 @@ import {
 import { runNativeLogin } from './native-oauth-login'
 import { loadNativeTokenSet, type NativeTokenStoreIo, persistNativeTokenSet } from './native-token-store'
 import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
-import { createParentStartMarkerResolver, parentWatchdogEnv } from './parent-process-identity'
+import { resolvePackageUpdate } from './package-update'
+import {
+  createParentStartMarkerResolver,
+  electronProcessStartMarker,
+  parentWatchdogEnv
+} from './parent-process-identity'
 import { registerPetOverlayIpc } from './pet-overlay-ipc'
 import {
   buildRegistryProfileRoutes,
@@ -2825,6 +2830,18 @@ async function resolveHealedBranch(updateRoot, branch) {
 }
 
 async function checkUpdates() {
+  const packageUpdate = resolvePackageUpdate(process.env)
+
+  if (packageUpdate) {
+    return {
+      supported: false,
+      reason: `${packageUpdate.kind}-managed`,
+      message: packageUpdate.message,
+      command: packageUpdate.command,
+      fetchedAt: Date.now()
+    }
+  }
+
   const updateRoot = resolveUpdateRoot()
   let { branch } = readDesktopUpdateConfig()
   const gitDir = path.join(updateRoot, '.git')
@@ -3546,6 +3563,14 @@ async function releaseBackendLock(updateRoot, tag) {
 // Detection (checkUpdates / commit changelog / "N behind") stays in the UI;
 // only this apply action changed.
 async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
+  // Packaged installs (deb/rpm/AppImage/Snap/Flatpak) can't self-update via
+  // git — route the user to their package manager's update path instead.
+  const packageUpdate = resolvePackageUpdate(process.env)
+
+  if (packageUpdate) {
+    return { ok: true, manual: true, command: packageUpdate.command, message: packageUpdate.message }
+  }
+
   if (updateInFlight) {
     throw new Error('An update is already in progress.')
   }
