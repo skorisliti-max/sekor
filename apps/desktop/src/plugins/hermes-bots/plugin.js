@@ -5163,7 +5163,13 @@ function resolveRosterMentions(text, roster, active = {}) {
  *  duplicate keys make React reconciliation repeat whole blocks of the list
  *  on every poll repaint (the Aug 2026 dupe-bots smear). */
 function botRosterKey(bot) {
-  return `${bot?.connectionId || 'legacy'}::${bot?.name || 'default'}`
+  const name = bot?.name
+
+  if (!name) {
+    return null
+  }
+
+  return `${bot?.connectionId || 'legacy'}::${name}`
 }
 
 function botRouteKey(route) {
@@ -6632,7 +6638,7 @@ function resolveLegacyMemberDescriptor(descriptor, roster) {
  *  source's row may become remote after a connection switch, so retaining it
  *  here is what keeps the same room intact across machines. */
 function durableGroupChatMembers(bots) {
-  return (bots || []).map(bot => {
+  return (bots || []).filter(bot => botRosterKey(bot)).map(bot => {
     // Persistence pass over the whole seated roster: an orphaned member
     // (connection deleted) keeps its identity and simply persists with no
     // route — the same degraded shape the hydrate annotate produces. The
@@ -8109,14 +8115,36 @@ function heldMemberWatermarkAdvance(seen, logLength) {
 async function runGroupChatRounds(group, members, thread) {
   const startEpoch = ($groupChats.get()[group] || {}).epoch || 0
   const isCurrent = () => (($groupChats.get()[group] || {}).epoch || 0) === startEpoch
+  const activeMembers = () => {
+    const room = $groupChats.get()[group] || {}
+
+    // Modern rooms persist the complete source-qualified roster. Re-read it
+    // at every round and member boundary so removing a bot during an active
+    // turn cannot schedule that bot again later in the same drive.
+    if (Array.isArray(room.members)) {
+      const activeKeys = new Set(room.members.map(botRosterKey).filter(Boolean))
+      return members.filter(member => {
+        const key = botRosterKey(member)
+        return key && activeKeys.has(key)
+      })
+    }
+
+    return members
+  }
   let posted = 0
 
   try {
     for (let round = 0; round < GROUP_CHAT_MAX_ROUNDS; round++) {
+      const roundMembers = activeMembers()
+
+      if (!roundMembers.length) {
+        return
+      }
+
       // Deliver any replies that finished after their turn timed out —
       // every member, not just this round's responders, so long work is
       // late, never lost.
-      for (const member of members) {
+      for (const member of roundMembers) {
         if (!isCurrent()) {
           recordGroupActivity(group, { kind: 'cancelled', member: null, thread })
           return
@@ -8139,12 +8167,12 @@ async function runGroupChatRounds(group, members, thread) {
       // value shape, since markers are a bare number pre-thread or
       // {before, thread} post-thread.
       const strandedNow = ($groupChats.get()[group] || {}).stranded || {}
-      const responders = rotateGroupSpeakers(resolveGroupResponders(roomLog, members), round)
+      const responders = rotateGroupSpeakers(resolveGroupResponders(roomLog, roundMembers), round)
         .filter(member => !Object.prototype.hasOwnProperty.call(strandedNow, groupMemberKey(member)))
       let spokeThisRound = 0
 
       for (const member of responders) {
-        if (!isCurrent() || posted >= GROUP_CHAT_MAX_MESSAGES) {
+        if (!isCurrent() || posted >= GROUP_CHAT_MAX_MESSAGES || !activeMembers().some(active => botRosterKey(active) === botRosterKey(member))) {
           if (!isCurrent()) {
             recordGroupActivity(group, { kind: 'cancelled', member: null, thread })
           }
@@ -12214,42 +12242,61 @@ function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRena
   const [name, setName] = useState(group)
   const [image, setImage] = useState(current)
   const [checked, setChecked] = useState({})
+  const [query, setQuery] = useState('')
+  const [workingGroup, setWorkingGroup] = useState(group)
 
   const candidatesByKey = new Map()
 
   for (const bot of members || []) {
-    candidatesByKey.set(botRosterKey(bot), bot)
+    const key = botRosterKey(bot)
+
+    if (key) {
+      candidatesByKey.set(key, bot)
+    }
   }
 
   // Prefer a live roster row over its persisted descriptor while retaining
   // offline members that exist only in the room record.
   for (const bot of roster || []) {
-    candidatesByKey.set(botRosterKey(bot), bot)
+    const key = botRosterKey(bot)
+
+    if (key) {
+      candidatesByKey.set(key, bot)
+    }
   }
 
   const candidates = [...candidatesByKey.values()]
   const selected = candidates.filter(bot => checked[botRosterKey(bot)])
+  const visible = filterBots(candidates, allMeta, query)
   const atCap = selected.length >= GROUP_CHAT_MAX_MEMBERS
 
   useEffect(() => {
     if (open) {
       setName(group)
       setImage(current)
-      setChecked(Object.fromEntries((members || []).map(bot => [botRosterKey(bot), true])))
+      setChecked(Object.fromEntries((members || []).filter(bot => botRosterKey(bot)).map(bot => [botRosterKey(bot), true])))
+      setQuery('')
+      setWorkingGroup(group)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, group])
 
   const save = async () => {
-    if (selected.length < 2 || selected.length > GROUP_CHAT_MAX_MEMBERS) {
-      host.notifyError(new Error(`Group chats require 2–${GROUP_CHAT_MAX_MEMBERS} bots`), 'Could not save group')
+    if (!selected.length || selected.length > GROUP_CHAT_MAX_MEMBERS) {
+      host.notifyError(new Error(`Group chats require 1–${GROUP_CHAT_MAX_MEMBERS} bots`), 'Could not save group')
       return
     }
 
-    const finalName = await renameGroupChat(group, name, members)
+    let finalName = workingGroup
 
-    if (finalName === null) {
-      return // collision — dialog stays open for a different name
+    if (workingGroup === group) {
+      finalName = await renameGroupChat(group, name, members)
+
+      if (finalName === null) {
+        return // collision — dialog stays open for a different name
+      }
+
+      setWorkingGroup(finalName)
     }
 
     if (image !== current) {
@@ -12270,6 +12317,11 @@ function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRena
     }
   }
 
+  const disband = async () => {
+    await disbandGroupChat(workingGroup, members)
+    onClose()
+  }
+
   return jsx(Dialog, {
     open,
     onOpenChange: value => {
@@ -12284,7 +12336,7 @@ function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRena
           children: [
             jsx(DialogTitle, { children: 'Group settings' }),
             jsx(DialogDescription, {
-              children: `Rename the group, set a room picture, or choose 2–${GROUP_CHAT_MAX_MEMBERS} members.`
+              children: `Rename the group, set a room picture, or choose 1–${GROUP_CHAT_MAX_MEMBERS} members.`
             })
           ]
         }),
@@ -12307,8 +12359,15 @@ function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRena
             onChange: event => setName(event.target.value)
           })
         }),
+        jsx(SearchField, {
+          'aria-label': 'Search group members',
+          containerClassName: 'w-full',
+          inputClassName: 'w-full',
+          placeholder: 'Search members…',
+          value: query,
+          onChange: setQuery
+        }),
         jsxs('div', {
-          className: 'grid gap-1.5',
           children: [
             jsx('div', {
               className: 'text-xs font-medium text-(--ui-text-secondary)',
@@ -12319,7 +12378,7 @@ function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRena
               children: jsx('div', {
                 'aria-label': 'Group members',
                 className: 'grid gap-0.5 p-1.5',
-                children: candidates.map(bot => {
+                children: visible.map(bot => {
                   const key = botRosterKey(bot)
                   const isChecked = Boolean(checked[key])
                   const disabled = !isChecked && atCap
@@ -12353,8 +12412,11 @@ function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRena
         jsxs(DialogFooter, {
           children: [
             jsx(Button, { variant: 'secondary', onClick: onClose, children: 'Cancel' }),
+            selected.length === 0
+              ? jsx(Button, { variant: 'destructive', onClick: () => void disband(), children: 'Disband' })
+              : null,
             jsx(Button, {
-              disabled: !name.trim() || selected.length < 2,
+              disabled: !name.trim() || !selected.length,
               onClick: () => void save(),
               children: `Save (${selected.length})`
             })
