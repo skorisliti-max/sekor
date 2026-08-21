@@ -6522,14 +6522,37 @@ function groupLastActivity(room) {
   return log.length ? log[log.length - 1].at || 0 : 0
 }
 
-/** Seat a group's member roster: local bots whose meta names the group, plus
- *  the room record's stored descriptors (remote members can't ride bot-meta).
- *  Prefers the LIVE roster row for a stored descriptor when present. */
+/** Seat a group's member roster. Modern roomId-backed rooms persist every
+ *  source-qualified member, so their non-empty stored roster is authoritative;
+ *  otherwise stale local profile metadata could re-seat a bot removed in Settings.
+ *  Legacy rooms still combine local profile membership with stored remote
+ *  descriptors. Prefers the LIVE roster row when present. */
 function groupChatMemberBots(group, roster, metaByName) {
+  const room = $groupChats.get()[group] || {}
+  const stored = room.members || []
+
+  if (stored.length && room.roomId) {
+    const seated = new Set()
+    const members = []
+
+    for (const descriptor of stored) {
+      const resolved = resolveLegacyMemberDescriptor(descriptor, roster)
+      const key = botRosterKey(resolved)
+
+      if (!key || seated.has(key)) {
+        continue
+      }
+
+      seated.add(key)
+      members.push((roster || []).find(bot => !bot?.ghost && botRosterKey(bot) === key) || resolved)
+    }
+
+    return members
+  }
+
   const local = (roster || []).filter(
     bot => botGroups(botRosterMeta(bot, metaByName)).includes(group)
   )
-  const stored = ($groupChats.get()[group] || {}).members || []
   const seated = new Set(local.map(botRosterKey))
   const remote = []
 
@@ -6546,7 +6569,7 @@ function groupChatMemberBots(group, roster, metaByName) {
     const resolved = resolveLegacyMemberDescriptor(descriptor, roster)
     const key = botRosterKey(resolved)
 
-    if (seated.has(key)) {
+    if (!key || seated.has(key)) {
       continue
     }
 
@@ -6636,6 +6659,138 @@ function durableGroupChatMembers(bots) {
       sourceScoped: Boolean(route)
     }
   })
+}
+
+/** Replace an existing room's complete member set. The durable room roster is
+ *  authoritative; local profile metadata is updated as a compatibility and
+ *  discovery projection, including removal from profiles no longer seated. */
+async function replaceGroupChatMembers(group, bots) {
+  const unique = []
+  const seen = new Set()
+
+  for (const bot of bots || []) {
+    const key = botRosterKey(bot)
+
+    if (!key || seen.has(key)) {
+      continue
+    }
+
+    seen.add(key)
+    unique.push(bot)
+  }
+
+  if (!unique.length || unique.length > GROUP_CHAT_MAX_MEMBERS) {
+    throw new Error(`Group chats require 1–${GROUP_CHAT_MAX_MEMBERS} bots`)
+  }
+
+  const metaSnapshot = $botMeta.get()
+  // Metadata is keyed by botMetaKey (a source route key for scoped rows, the
+  // bare name otherwise), so match profiles on that — not on `name`, which
+  // collides across connections.
+  const nextLocal = new Map()
+
+  for (const bot of unique) {
+    if (bot.remoteSource) {
+      continue
+    }
+
+    const key = botMetaKey(bot)
+
+    if (key) {
+      nextLocal.set(key, bot)
+    }
+  }
+
+  // Every profile whose metadata must change: the new local members, plus any
+  // profile still claiming this group so a removal actually un-seats it.
+  const owners = new Map(nextLocal)
+
+  for (const [key, meta] of Object.entries(metaSnapshot || {})) {
+    if (owners.has(key) || !botGroups(meta).includes(group)) {
+      continue
+    }
+
+    // Prefer the live row: saveBotMeta routes a source-scoped write through
+    // its connection, which a bare key string cannot describe.
+    owners.set(key, ($lastRoster.get() || []).find(candidate => botMetaKey(candidate) === key) || key)
+  }
+
+  const entries = [...owners.entries()]
+  const writes = await Promise.allSettled(
+    entries.map(([key, owner]) =>
+      saveBotMeta(owner, groupMembershipPatch(metaSnapshot[key], group, nextLocal.has(key)))
+    )
+  )
+  const labelFor = index => {
+    const [key, owner] = entries[index]
+
+    return typeof owner === 'string' ? key : displayName(owner, metaSnapshot[key])
+  }
+  const failed = writes
+    .map((result, index) => ({ result, index }))
+    .filter(({ result }) => result.status === 'rejected' || result.value?.serverOutcome === 'failed')
+
+  if (failed.length) {
+    // Only profiles whose new metadata was confirmed remotely need a remote
+    // rollback. A profile that explicitly rejected the write is already at the
+    // old remote value; trying to "restore" it would make a failed rollback
+    // look like a remote inconsistency that this operation did not create.
+    const rollbackIndexes = writes
+      .map((result, index) => ({ result, index }))
+      .filter(({ result }) => result.status === 'fulfilled' && result.value?.serverOutcome === 'persisted')
+      .map(({ index }) => index)
+    const rollbackResults = await Promise.allSettled(
+      rollbackIndexes.map(index => {
+        const [key, owner] = entries[index]
+        const prior = metaSnapshot[key] || {}
+
+        return saveBotMeta(owner, {
+          groups: Array.isArray(prior.groups) ? prior.groups : [],
+          group: prior.group || null
+        })
+      })
+    )
+    const rollbackFailures = rollbackResults
+      .map((result, position) => ({ result, index: rollbackIndexes[position] }))
+      .filter(({ result }) => result.status === 'rejected' || result.value?.serverOutcome !== 'persisted')
+
+    // saveBotMeta is a merge API for normal edits. Restore the exact snapshot
+    // locally as the final reconciliation step so profiles that had no
+    // explicit group fields are not left with synthetic empty projections.
+    $botMeta.set(metaSnapshot)
+    persistBotMetaSnapshot(metaSnapshot, unique.some(bot => bot.sourceScoped))
+
+    const details = failed.map(({ result, index }) => {
+      if (result.status === 'rejected') {
+        return `${labelFor(index)}: ${result.reason?.message || 'write failed'}`
+      }
+
+      return `${labelFor(index)}: server rejected the write`
+    })
+
+    if (rollbackFailures.length) {
+      const rollbackDetails = rollbackFailures.map(({ result, index }) => {
+        if (result.status === 'rejected') {
+          return `${labelFor(index)}: ${result.reason?.message || 'rollback failed'}`
+        }
+
+        return `${labelFor(index)}: rollback was not confirmed by the server`
+      })
+
+      throw new Error(
+        `Could not save group members (${details.join(', ')}); rollback could not be confirmed (${rollbackDetails.join(', ')}), remote metadata may be inconsistent`
+      )
+    }
+
+    throw new Error(`Could not save group members (${details.join(', ')}); changes were rolled back`)
+  }
+
+  updateGroupChat(group, room => {
+    room.members = durableGroupChatMembers(unique)
+    return room
+  })
+
+  return unique
 }
 
 /** Existing group names, alphabetical — feeds the Manage-groups dialog. */
@@ -11859,14 +12014,35 @@ function GroupDialog({ bot, onClose }) {
   const current = botGroups(botRosterMeta(bot, meta))
   const groups = knownGroups(meta)
 
-  const setMembership = (group, enabled) => {
-    void saveBotMeta(bot, groupMembershipPatch(botRosterMeta(bot, meta), group, enabled))
-    host.notify({
-      kind: 'info',
-      message: enabled
-        ? `${displayName(bot, botRosterMeta(bot, meta))} added to “${group}”`
-        : `${displayName(bot, botRosterMeta(bot, meta))} removed from “${group}”`
-    })
+  const setMembership = async (group, enabled) => {
+    // One snapshot per edit: the computed member list and the notification
+    // text below must describe the same moment, and both are read across
+    // awaits (#91389 review).
+    const metaSnapshot = $botMeta.get()
+    const name = displayName(bot, botRosterMeta(bot, metaSnapshot))
+
+    try {
+      const room = $groupChats.get()[group]
+
+      if (Array.isArray(room?.members) && room.members.length) {
+        const currentMembers = groupChatMemberBots(group, $lastRoster.get(), metaSnapshot)
+        const botKey = botRosterKey(bot)
+        const nextMembers = enabled
+          ? [...currentMembers.filter(member => botRosterKey(member) !== botKey), bot]
+          : currentMembers.filter(member => botRosterKey(member) !== botKey)
+
+        await replaceGroupChatMembers(group, nextMembers)
+      } else {
+        await saveBotMeta(bot, groupMembershipPatch(botRosterMeta(bot, metaSnapshot), group, enabled))
+      }
+
+      host.notify({
+        kind: 'info',
+        message: enabled ? `${name} added to “${group}”` : `${name} removed from “${group}”`
+      })
+    } catch (error) {
+      host.notifyError(error, `Could not update “${group}” members`)
+    }
   }
 
   return jsx(Dialog, {
@@ -11901,7 +12077,7 @@ function GroupDialog({ bot, onClose }) {
                     children: [
                       jsx(Checkbox, {
                         checked: enabled,
-                        onCheckedChange: checked => setMembership(group, checked === true)
+                        onCheckedChange: checked => void setMembership(group, checked === true)
                       }),
                       jsx('span', { children: group })
                     ]
@@ -11918,7 +12094,7 @@ function GroupDialog({ bot, onClose }) {
             const trimmed = name.trim()
 
             if (trimmed) {
-              setMembership(trimmed, true)
+              void setMembership(trimmed, true)
               setName('')
             }
           },
@@ -12031,21 +12207,45 @@ function GroupImageControls({ image, onImage, seedName, seedMembers }) {
 /** Edit an existing group chat's name and picture. Renames re-key the room
  *  and every local member's membership (renameGroupChat); the picture rides
  *  the room record. Both apply on Save so a cancelled dialog changes nothing. */
-function GroupChatSettingsDialog({ group, members, open, onClose, onRenamed }) {
+function GroupChatSettingsDialog({ group, members, roster, open, onClose, onRenamed }) {
   const rooms = useValue($groupChats)
+  const allMeta = useValue($botMeta)
   const current = (rooms[group] || {}).image || null
   const [name, setName] = useState(group)
   const [image, setImage] = useState(current)
+  const [checked, setChecked] = useState({})
+
+  const candidatesByKey = new Map()
+
+  for (const bot of members || []) {
+    candidatesByKey.set(botRosterKey(bot), bot)
+  }
+
+  // Prefer a live roster row over its persisted descriptor while retaining
+  // offline members that exist only in the room record.
+  for (const bot of roster || []) {
+    candidatesByKey.set(botRosterKey(bot), bot)
+  }
+
+  const candidates = [...candidatesByKey.values()]
+  const selected = candidates.filter(bot => checked[botRosterKey(bot)])
+  const atCap = selected.length >= GROUP_CHAT_MAX_MEMBERS
 
   useEffect(() => {
     if (open) {
       setName(group)
       setImage(current)
+      setChecked(Object.fromEntries((members || []).map(bot => [botRosterKey(bot), true])))
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, group])
 
   const save = async () => {
+    if (selected.length < 2 || selected.length > GROUP_CHAT_MAX_MEMBERS) {
+      host.notifyError(new Error(`Group chats require 2–${GROUP_CHAT_MAX_MEMBERS} bots`), 'Could not save group')
+      return
+    }
+
     const finalName = await renameGroupChat(group, name, members)
 
     if (finalName === null) {
@@ -12054,6 +12254,13 @@ function GroupChatSettingsDialog({ group, members, open, onClose, onRenamed }) {
 
     if (image !== current) {
       setGroupChatImage(finalName, image)
+    }
+
+    try {
+      await replaceGroupChatMembers(finalName, selected)
+    } catch (error) {
+      host.notifyError(error, 'Could not save group members')
+      return
     }
 
     onClose()
@@ -12077,7 +12284,7 @@ function GroupChatSettingsDialog({ group, members, open, onClose, onRenamed }) {
           children: [
             jsx(DialogTitle, { children: 'Group settings' }),
             jsx(DialogDescription, {
-              children: 'Rename the group or set a room picture. Members and history are kept.'
+              children: `Rename the group, set a room picture, or choose 2–${GROUP_CHAT_MAX_MEMBERS} members.`
             })
           ]
         }),
@@ -12100,10 +12307,57 @@ function GroupChatSettingsDialog({ group, members, open, onClose, onRenamed }) {
             onChange: event => setName(event.target.value)
           })
         }),
+        jsxs('div', {
+          className: 'grid gap-1.5',
+          children: [
+            jsx('div', {
+              className: 'text-xs font-medium text-(--ui-text-secondary)',
+              children: `Members (${selected.length}/${GROUP_CHAT_MAX_MEMBERS})`
+            }),
+            jsx(ScrollArea, {
+              className: 'max-h-52 min-h-0 rounded-md border border-(--ui-border-subtle)',
+              children: jsx('div', {
+                'aria-label': 'Group members',
+                className: 'grid gap-0.5 p-1.5',
+                children: candidates.map(bot => {
+                  const key = botRosterKey(bot)
+                  const isChecked = Boolean(checked[key])
+                  const disabled = !isChecked && atCap
+                  const meta = botRosterMeta(bot, allMeta)
+
+                  return jsxs('label', {
+                    className: cn(
+                      'flex cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-xs hover:bg-(--chrome-action-hover)',
+                      disabled && 'cursor-not-allowed opacity-50'
+                    ),
+                    children: [
+                      jsx(Checkbox, {
+                        checked: isChecked,
+                        disabled,
+                        onCheckedChange: value => setChecked(prev => ({ ...prev, [key]: Boolean(value) }))
+                      }),
+                      jsx('span', { className: 'min-w-0 flex-1 truncate', children: displayName(bot, meta) }),
+                      bot.remoteSource && bot.connectionLabel
+                        ? jsx('span', {
+                            className: 'truncate text-[0.625rem] text-(--ui-text-quaternary)',
+                            children: bot.connectionLabel
+                          })
+                        : null
+                    ]
+                  }, key)
+                })
+              })
+            })
+          ]
+        }),
         jsxs(DialogFooter, {
           children: [
             jsx(Button, { variant: 'secondary', onClick: onClose, children: 'Cancel' }),
-            jsx(Button, { disabled: !name.trim(), onClick: () => void save(), children: 'Save' })
+            jsx(Button, {
+              disabled: !name.trim() || selected.length < 2,
+              onClick: () => void save(),
+              children: `Save (${selected.length})`
+            })
           ]
         })
       ]
@@ -12819,6 +13073,7 @@ function migrateGroupComposerDraft(oldKey, newKey) {
 function GroupChatWorkspace({ group, members, onBack, visible = true }) {
   const rooms = useValue($groupChats)
   const allMeta = useValue($botMeta)
+  const roster = useValue($lastRoster)
   const room = rooms[group] || { log: [], running: false }
   const composerKey = groupComposerDraftKey(group, room)
   const composerKeyRef = useRef(composerKey)
@@ -13588,6 +13843,7 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
       jsx(GroupChatSettingsDialog, {
         group,
         members,
+        roster,
         open: settingsOpen,
         onClose: () => setSettingsOpen(false)
       }),
