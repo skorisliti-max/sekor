@@ -6091,12 +6091,6 @@ async function openRosterBot(bot) {
     openGroupChat(currentGroup)
   }
 
-  if ($botUnread.get()[key]) {
-    const next = { ...$botUnread.get() }
-    delete next[key]
-    $botUnread.set(next)
-  }
-
   try {
     // Activation selects this row's source only. Canonical identity is resolved
     // after that by the owner profile's "Bot Chat" title registry.
@@ -6125,6 +6119,15 @@ async function openRosterBot(bot) {
     }
 
     if (opened) {
+      // Reading acknowledgement follows a successful foreground transition.
+      // A failed source lookup/open leaves both the prior workspace and the
+      // unread marker intact so Retry still tells the truth.
+      if ($botUnread.get()[key]) {
+        const next = { ...$botUnread.get() }
+        delete next[key]
+        $botUnread.set(next)
+      }
+
       // This is not an identity preference: opening already completed through
       // the name registry. Keep only enough ephemeral state to release the
       // home if another tab later claims the center. Track BOTH identities —

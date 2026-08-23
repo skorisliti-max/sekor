@@ -143,6 +143,7 @@ globalThis.__home = {
   closeGroupChatMainTab,
   prepareBotSource,
   $botMeta,
+  $botUnread,
   $botsPaneVisible,
   $botChatFocused,
   $botsHomeFronted,
@@ -524,18 +525,22 @@ test('an older gateway gets an actionable Bot Mode update message', async () => 
   const t = load()
   t.setPluginCtx({ storage: { set: () => undefined } })
   t.$botsPaneVisible.set(true)
-  t.host.requestProfile = async () => {
-    throw new Error('Unknown method profiles.list')
-  }
-
-  const result = await t.openRosterBot({
+  const bot = {
     connectionId: 'work-vps',
     connectionLabel: 'Work',
     name: 'writer',
     sourceScoped: true
-  })
+  }
+  const key = t.botRosterKey(bot)
+  t.$botUnread.set({ [key]: true })
+  t.host.requestProfile = async () => {
+    throw new Error('Unknown method profiles.list')
+  }
+
+  const result = await t.openRosterBot(bot)
 
   assert.equal(result, false)
+  assert.equal(t.$botUnread.get()[key], true, 'source preparation failure leaves unread activity actionable')
   assert.equal(t.notifications.at(-1).title, 'Update this gateway to use Bot Mode')
   assert.equal(t.notifications.at(-1).message, 'Update Work, then try again.')
 })
@@ -562,6 +567,9 @@ test('a local bot chat retires the prior group tab before taking the center', as
   t.setPluginCtx({ storage: { set: () => undefined } })
   t.$botsPaneVisible.set(true)
   t.$groupChats.set({ 'Launch room': { roomId: 'r-launch', log: [], watermarks: {}, sessions: {} } })
+  const bot = { connectionId: 'local', name: 'writer' }
+  const key = t.botRosterKey(bot)
+  t.$botUnread.set({ [key]: true })
   t.host.openSession = async () => undefined
   t.host.request = async method => {
     if (method === 'session.list') {
@@ -576,13 +584,14 @@ test('a local bot chat retires the prior group tab before taking the center', as
   assert.ok(groupEntry)
   assert.equal(t.$groupChatWorkspace.get(), 'Launch room')
 
-  const result = await t.openRosterBot({ connectionId: 'local', name: 'writer' })
+  const result = await t.openRosterBot(bot)
 
   assert.equal(result, true)
   assert.equal(t.$groupChatWorkspace.get(), null)
   assert.equal(groupEntry.disposed, true, 'the local bot chat must release the group workspace owner')
   assert.equal(t.$openBotChat.get()?.key, 'local::writer')
   assert.equal(t.$openBotChat.get()?.openedRegistryId, 'bot-chat')
+  assert.equal(t.$botUnread.get()[key], undefined, 'the exact chat is acknowledged only after it fronts')
 })
 
 test('a failed canonical-chat open preserves the visible group owner', async () => {
@@ -590,6 +599,9 @@ test('a failed canonical-chat open preserves the visible group owner', async () 
   t.setPluginCtx({ storage: { set: () => undefined } })
   t.$botsPaneVisible.set(true)
   t.$groupChats.set({ 'Launch room': { roomId: 'r-launch', log: [], watermarks: {}, sessions: {} } })
+  const bot = { connectionId: 'local', name: 'writer' }
+  const key = t.botRosterKey(bot)
+  t.$botUnread.set({ [key]: true })
   t.host.openSession = async () => {
     throw new Error('gateway unavailable')
   }
@@ -603,7 +615,7 @@ test('a failed canonical-chat open preserves the visible group owner', async () 
 
   t.openGroupChat('Launch room')
   const groupEntry = t.opened.find(entry => entry.id === 'hermes-bots:group:launch-room')
-  const result = await t.openRosterBot({ connectionId: 'local', name: 'writer' })
+  const result = await t.openRosterBot(bot)
 
   assert.equal(result, false)
   assert.equal(t.$groupChatWorkspace.get(), 'Launch room')
@@ -612,6 +624,7 @@ test('a failed canonical-chat open preserves the visible group owner', async () 
   assert.notEqual(restoredGroup, groupEntry)
   assert.equal(restoredGroup.disposed, false, 'a failed transition re-registers the group tab')
   assert.equal(t.$openBotChat.get(), null)
+  assert.equal(t.$botUnread.get()[key], true, 'a failed open must preserve the unread marker for Retry')
   assert.equal(t.notifications.at(-1).kind, 'error')
 })
 
