@@ -119,10 +119,12 @@ const $lastSources = atom([])
  *  delivery path: RPC, CLI (bot-to-bot), cron runs, other machines. */
 const $botUnread = atom({})
 
-// last_active watermark per source-qualified bot, seeded on first poll so a
-// fresh mount doesn't mark ancient history unread.
+// last_active watermark per source-qualified bot. Every key seeds independently
+// so a gateway discovered after the first poll doesn't mark old history unread.
+// Entries intentionally survive a bot's temporary absence from the roster: when
+// it returns, only activity newer than its own last-seen watermark badges, not
+// the gap while it was missing.
 const rosterWatermarks = new Map()
-let watermarksSeeded = false
 
 /** User pref: toast on every new bot activity. Default OFF — a busy roster
  *  (cron runs, bot-to-bot chatter) turns the toasts into a firehose, and the
@@ -146,17 +148,15 @@ function setActivityToasts(enabled) {
  *  last_session alone never sees the hidden Bot Chat, so DMs delivered
  *  there would neither badge nor toast. */
 function trackInboundActivity(roster) {
-  const seeding = !watermarksSeeded
-  watermarksSeeded = true
-
   for (const bot of roster) {
     const key = botSelectionKey(bot)
     const activity = botActivitySession(bot)
     const ts = activity?.last_active || 0
+    const seeded = rosterWatermarks.has(key)
     const prev = rosterWatermarks.get(key) || 0
     rosterWatermarks.set(key, Math.max(prev, ts))
 
-    if (seeding || ts <= prev) {
+    if (!seeded || ts <= prev) {
       continue
     }
 

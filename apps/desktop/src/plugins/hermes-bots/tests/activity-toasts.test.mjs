@@ -67,6 +67,41 @@ test('opt-in: enabling the pref restores per-activity toasts', () => {
   assert.match(t.notifications[0].title, /New message for researcher/)
 })
 
+test('a bot discovered after the first poll seeds without a false unread badge', () => {
+  const t = loadTracker(false)
+  const first = rosterAt(100)
+  const late = ts => ({ name: 'late-arrival', last_session: { last_active: ts, preview: 'existing history' } })
+
+  t.trackInboundActivity(first)
+  t.trackInboundActivity([...first, late(300)])
+  assert.equal(t.$botUnread.get()['late-arrival'], undefined, 'discovery must not treat history as new activity')
+
+  t.trackInboundActivity([...first, late(400)])
+  assert.equal(t.$botUnread.get()['late-arrival'], true, 'activity after discovery must still mark the bot unread')
+})
+
+test('watermark survives a temporary roster absence: only newer activity badges on return', () => {
+  // A bot missing from one poll must not lose its watermark — otherwise its
+  // return would re-badge the entire gap as unread.
+  const newer = loadTracker(false)
+  newer.trackInboundActivity(rosterAt(100)) // poll 1: present, seeds
+  assert.equal(newer.$botUnread.get().researcher, undefined)
+  newer.trackInboundActivity([]) // poll 2: absent from the roster
+  newer.trackInboundActivity(rosterAt(300)) // poll 3: back with newer activity
+  assert.equal(newer.$botUnread.get().researcher, true, 'genuinely newer activity on return must mark unread')
+
+  const older = loadTracker(false)
+  older.trackInboundActivity(rosterAt(500)) // poll 1: present, seeds
+  older.trackInboundActivity([]) // poll 2: absent
+  older.trackInboundActivity(rosterAt(500)) // poll 3: back, equal timestamp
+  older.trackInboundActivity(rosterAt(400)) // poll 4: stale snapshot behind the kept watermark
+  assert.equal(
+    older.$botUnread.get().researcher,
+    undefined,
+    'an equal or older last_active on return must stay quiet'
+  )
+})
+
 test('pref defaults OFF and persists via ctx.storage under activity-toasts', () => {
   const t = loadTracker(false)
   assert.equal(t.$activityToasts.get(), false, 'default must be off')
