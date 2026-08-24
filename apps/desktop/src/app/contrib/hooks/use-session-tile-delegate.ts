@@ -7,11 +7,18 @@ import { requestForSessionProfile, type SessionOwnerScope } from '@/store/sessio
 import { publishSessionState, sessionTileOwnerRoute, setSessionTileDelegate } from '@/store/session-states'
 import type { SessionResumeResponse } from '@/types/hermes'
 
+import { graftRefreshedTailOntoBackfill } from '../../chat/transcript-backfill'
 import type { usePromptActions } from '../../session/hooks/use-prompt-actions'
 import { singleFlightSessionResume } from '../../session/hooks/use-prompt-actions/single-flight-resume'
 import { markSessionRecentlyInterrupted, withSessionNotFoundResume } from '../../session/hooks/use-prompt-actions/utils'
-import { resolveSessionProfile } from '../../session/hooks/use-session-actions/utils'
+import {
+  overlayConcurrentMessageChanges,
+  preserveLocalPendingTurnMessages,
+  reconcileResumeMessages,
+  resolveSessionProfile
+} from '../../session/hooks/use-session-actions/utils'
 import type { useSessionStateCache } from '../../session/hooks/use-session-state-cache'
+import type { ClientSessionState } from '../../types'
 import type { GatewayRequester } from '../types'
 
 type SessionStateCache = ReturnType<typeof useSessionStateCache>
@@ -147,9 +154,47 @@ export function useSessionTileDelegate({
           }
         )
       },
-      resumeTile: async storedSessionId => {
+      resumeTile: async (storedSessionId, options) => {
         const existing = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
         const cached = existing ? sessionStateByRuntimeIdRef.current.get(existing) : undefined
+
+        const hydrateTranscript = async (
+          runtimeId: string,
+          baseline: ClientSessionState,
+          owner: SessionOwnerScope
+        ): Promise<ClientSessionState> => {
+          const restScope =
+            owner && typeof owner === 'object'
+              ? { connectionId: owner.connectionId, profile: owner.targetProfile || owner.profile }
+              : owner
+
+          const persisted = await getLatestSessionMessages(storedSessionId, restScope).catch(() => null)
+
+          if (!persisted) {
+            return baseline
+          }
+
+          return updateSessionState(
+            runtimeId,
+            state => {
+              const authoritative = graftRefreshedTailOntoBackfill(
+                toChatMessages(persisted.messages),
+                baseline.messages
+              )
+
+              const reconciled = preserveLocalPendingTurnMessages(
+                reconcileResumeMessages(authoritative, baseline.messages),
+                baseline.messages
+              )
+
+              return {
+                ...state,
+                messages: overlayConcurrentMessageChanges(reconciled, baseline.messages, state.messages)
+              }
+            },
+            storedSessionId
+          )
+        }
 
         // Warm path: reuse a live binding — but only when it still carries a
         // transcript (or is mid-turn, where messages legitimately stream in).
@@ -158,7 +203,14 @@ export function useSessionTileDelegate({
         // post-sleep/wake tile permanently empty. Fall through to a real
         // resume instead — it's idempotent for a genuinely live session.
         if (existing && cached?.storedSessionId === storedSessionId && (cached.busy || cached.messages.length > 0)) {
-          publishSessionState(existing, cached)
+          let refreshedState = cached
+
+          if (options?.refreshTranscript) {
+            const owner = await ownerForStoredSession(storedSessionId)
+            refreshedState = await hydrateTranscript(existing, cached, owner)
+          }
+
+          publishSessionState(existing, refreshedState)
 
           return existing
         }
@@ -193,7 +245,7 @@ export function useSessionTileDelegate({
           throw new Error('resume returned no session id')
         }
 
-        updateSessionState(
+        const hydratedState = updateSessionState(
           runtimeId,
           state => ({
             ...state,
@@ -203,6 +255,10 @@ export function useSessionTileDelegate({
           }),
           storedSessionId
         )
+
+        if (options?.refreshTranscript && prefetch) {
+          await hydrateTranscript(runtimeId, hydratedState, owner)
+        }
 
         return runtimeId
       },
