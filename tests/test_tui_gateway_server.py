@@ -14605,6 +14605,7 @@ def test_session_branch_writes_to_parent_profile_db(monkeypatch, tmp_path):
     """session.branch must copy history into the parent's profile state.db."""
     profile_home = tmp_path / "profiles" / "mlperf"
     profile_home.mkdir(parents=True)
+    (profile_home / "profile.yaml").write_text("name: mlperf\n", encoding="utf-8")
     seen: dict = {"msgs": []}
 
     class LaunchDB:
@@ -14737,6 +14738,7 @@ def test_session_branch_installs_parent_profile_secret_scope(monkeypatch, tmp_pa
 
     profile_home = tmp_path / "profiles" / "mlperf"
     profile_home.mkdir(parents=True)
+    (profile_home / "profile.yaml").write_text("name: mlperf\n", encoding="utf-8")
     (profile_home / ".env").write_text(
         "PROXMOX_TOKEN=mlperf-secret\n", encoding="utf-8"
     )
@@ -14829,6 +14831,7 @@ def test_session_branch_uses_persisted_display_history_after_compaction(monkeypa
     """A live branch must copy the complete visible transcript, not the compacted model tail."""
     profile_home = tmp_path / "profiles" / "mlperf"
     profile_home.mkdir(parents=True)
+    (profile_home / "profile.yaml").write_text("name: mlperf\n", encoding="utf-8")
     seen: dict = {"msgs": []}
 
     display_history = [
