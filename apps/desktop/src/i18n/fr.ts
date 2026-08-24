@@ -81,6 +81,8 @@ export const fr: Translations = {
       backendStopped: 'Backend arrêté',
       desktopBootFailed: 'Échec du démarrage',
       gatewayConnectionLost: 'Connexion au gateway perdue',
+      gatewayConnectionLostDetail:
+        "Nouvelle tentative en arrière-plan. Vous pouvez continuer à lire et rédiger — ouvrez les paramètres du gateway si le problème persiste.",
       gatewaySignInRequired: 'Connexion au gateway requise',
       ipcBridgeUnavailable: 'Le pont IPC du desktop est indisponible.'
     },
@@ -251,6 +253,7 @@ export const fr: Translations = {
     openStarmap: 'Ouvrir le graphe de mémoire',
     enterHud: 'Mode HUD',
     exitHud: 'Quitter le mode HUD',
+    resetHudLayout: 'Réinitialiser la taille et la position du HUD',
     layoutEditor: 'Éditeur de disposition',
     layoutEditorTitle: mod => `Éditeur de disposition — ${mod}-clic réinitialise la disposition`
   },
@@ -468,6 +471,24 @@ export const fr: Translations = {
       cancel: 'Annuler',
       empty: 'Aucune connexion enregistrée.'
     },
+    managedUpdates: {
+      title: 'Mises à jour gérées',
+      intro:
+        'Mettez à jour de manière transactionnelle les installations SSH gérées par le Desktop : les sessions actives sont laissées se terminer, le dépôt distant est mis à jour, puis chaque profil est restauré avec un reçu corrélé.',
+      sshConnection: 'Installation SSH gérée par le Desktop',
+      update: 'Mettre à jour',
+      updating: 'Mise à jour…',
+      progress: 'Fin des sessions actives, mise à jour de l’installation distante et restauration des profils…',
+      updated: 'Mise à jour terminée',
+      partial: 'Mise à jour terminée — échec de la restauration',
+      refused: 'Refusée',
+      failed: 'Échec de la mise à jour',
+      alreadyRunning: 'Une mise à jour est déjà en cours',
+      receipt: (id: string, outcome: string) => `Reçu ${id} · ${outcome}`,
+      receiptVersions: (pre: string, post: string) => `${pre} → ${post}`,
+      scopesRestored: (profiles: string) => `Profils restaurés : ${profiles}`,
+      scopeNotRestored: (profile: string, error: string) => `Profil « ${profile} » non restauré : ${error}`
+    },
     plugins: {
       title: 'Plugins du desktop',
       blurb: 'Intégrés ou placés dans le dossier desktop-plugins. Désactivez pour les décharger à chaud.',
@@ -658,6 +679,9 @@ export const fr: Translations = {
       reactionsDesc: 'Réactions emoji façon iMessage — réagissez aux messages, et Hermes peut réagir aux vôtres.',
       composerPopoutTitle: 'Détacher la zone de saisie',
       composerPopoutDesc: "Autoriser la zone de saisie à s'ouvrir dans une fenêtre flottante distincte.",
+      vibeHeartsTitle: "Cœurs d'ambiance",
+      vibeHeartsDesc:
+        "Des cœurs flottants apparaissent lorsque vous dites merci, « je t'aime », « good bot » ou envoyez un cœur. Cette option est indépendante des réactions aux messages ci-dessus.",
       embedsTitle: 'Intégrations en ligne',
       embedsDesc:
         "Les aperçus enrichis se chargent depuis des sites tiers (YouTube, X, …). Demander affiche un espace réservé jusqu'à ce que vous autorisiez chacun ; Toujours les charge automatiquement ; Désactivé conserve les liens simples.",
@@ -1148,6 +1172,10 @@ export const fr: Translations = {
       plainTextStoredTitle: 'Jeton stocké en clair',
       plainTextStoredDesc:
         "Le stockage sécurisé est indisponible. Le jeton enregistré est donc stocké sans chiffrement dans le fichier des paramètres de connexion de l'application sur cette machine. Installez ou activez GNOME Keyring ou KWallet pour le chiffrer.",
+      keychainEncryptionTitle: 'Chiffrer les secrets enregistrés avec le trousseau du système',
+      keychainEncryptionDesc:
+        "Désactivé par défaut. Une fois activé, les jetons du gateway et les identifiants de connexion sont chiffrés avec le trousseau du système (Trousseaux d'accès, GNOME Keyring ou Windows DPAPI) ; le système peut demander une autorisation ou un mot de passe. Sinon, ils sont stockés dans des fichiers ordinaires lisibles uniquement par votre compte utilisateur.",
+      keychainEncryptionFailed: "Impossible de modifier le chiffrement des secrets",
       testRemote: 'Tester le distant',
       saveForRestart: 'Enregistrer pour le prochain redémarrage',
       saveAndReconnect: 'Enregistrer et se reconnecter',
@@ -2114,6 +2142,14 @@ export const fr: Translations = {
     switchToConnection: name => `Basculer vers ${name}`,
     switchConnectionFailed: name => `Impossible de se connecter à ${name}`,
     manageProfiles: 'Gérer les profils…',
+    fleet: {
+      allOnGateway: 'Tous les profils de cette gateway',
+      gateway: gateway => `Profils sur ${gateway}`,
+      gatewayUnreachable: gateway => `${gateway} · inaccessible`,
+      onGateway: (name, gateway) => `${name} · ${gateway}`,
+      switchTo: (name, gateway) => `Basculer vers ${name} sur ${gateway}`,
+      deleteOn: gateway => ` sur ${gateway}`
+    },
     remoteOverride: {
       menuItem: 'Se connecter à un hôte distant…',
       badge: (host: string) => `S'exécute sur ${host}`,
@@ -2226,7 +2262,12 @@ export const fr: Translations = {
           : `${count} tâches planifiées seront ignorées jusqu'à ce que vous vérifiiez leurs paramètres de modèle.`,
       detailMore: (names, remaining) => `${names} et ${remaining} autre${remaining === 1 ? '' : 's'}`,
       review: 'Vérifier les tâches planifiées',
-      saveFailed: "Hermes n'a pas enregistré ce changement de modèle."
+      saveFailed: "Hermes n'a pas enregistré ce changement de modèle.",
+      confirmTitle: 'Avertissement sur la sélection du modèle',
+      confirmDetail: 'Confirmez uniquement si vous acceptez ce compromis.',
+      confirmAction: 'Confirmer',
+      declined:
+        "Changement de modèle annulé — vous avez refusé l'avertissement concernant l'offre avec entraînement sur les données."
     },
     search: 'Rechercher des tâches cron...',
     loading: 'Chargement des tâches cron...',
@@ -3204,6 +3245,7 @@ export const fr: Translations = {
       gateway: 'Gateway',
       gatewayReady: 'prêt',
       gatewayNeedsSetup: 'nécessite une configuration',
+      gatewayUnavailable: 'inférence indisponible',
       gatewayChecking: 'vérification',
       gatewayConnecting: 'connexion',
       gatewayOffline: 'hors ligne',
@@ -3312,6 +3354,9 @@ export const fr: Translations = {
     hide: 'Masquer',
     openPreview: "Ouvrir l'aperçu",
     openInBrowser: 'Ouvrir dans le navigateur',
+    openInExternal: 'Ouvrir dans une application externe',
+    popIn: 'Réintégrer',
+    popOut: 'Détacher',
     linkHint: "⌘/Ctrl-clic pour le panneau d'aperçu",
     sourceLineTitle: 'Clic pour sélectionner · shift-clic pour étendre · glisser vers le compositeur',
     source: 'SOURCE',
@@ -3422,6 +3467,7 @@ export const fr: Translations = {
     closeToRight: 'Fermer à droite',
     closeAll: 'Tout fermer',
     newSessionTab: 'Nouvel onglet de session',
+    newTab: 'Nouvel onglet',
     pluginDisabled: pluginId => `Plugin « ${pluginId} » désactivé`,
     pluginDisabledBody: 'Réactivez-le dans Paramètres → Plugins pour faire revenir le panneau.',
     missingPane: paneId => `panneau manquant : ${paneId}`,
@@ -3792,6 +3838,11 @@ export const fr: Translations = {
     editTurnUnavailable:
       "Ce tour ne figure plus dans l'historique du serveur (il a peut-être été supprimé lors de la compaction).",
     resumeFailed: 'Échec de la reprise',
+    readOnlyTranscriptTitle: 'Ouverte en lecture seule',
+    readOnlyTranscriptBody:
+      "Aucun backend connecté ne revendique encore cette ancienne conversation ; elle est donc ouverte comme transcription en lecture seule. Son historique est intact, mais l'envoi reste désactivé jusqu'à ce qu'un backend la prenne en charge.",
+    readOnlyTranscriptSendBlocked:
+      "Cette conversation est ouverte comme transcription en lecture seule — l'envoi est désactivé.",
     resumeStrandedTitle: 'Impossible de charger cette session',
     resumeStrandedBody:
       "La connexion à cette session a échoué et les nouvelles tentatives automatiques ont été abandonnées. Vérifiez que la Gateway est en cours d'exécution, puis réessayez.",
@@ -3810,6 +3861,7 @@ export const fr: Translations = {
     cwdStagedTitle: "Répertoire de travail en attente d'application",
     cwdStagedMessage: 'Redémarrez le backend desktop pour appliquer les modifications de cwd à cette session active.',
     modelSwitchFailed: 'Échec du changement de modèle',
+    hydrationSyncing: (profile: string) => `Synchronisation de ${profile}…`,
     sessionExported: 'Session exportée',
     sessionExportFailed: "Impossible d'exporter la session",
     imageSaved: 'Image enregistrée',
