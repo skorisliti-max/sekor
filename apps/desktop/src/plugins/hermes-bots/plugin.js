@@ -7765,7 +7765,18 @@ async function runGroupChatRounds(group, members, thread) {
         } catch (error) {
           recordGroupActivity(group, { kind: 'failed', member: member.name, thread })
           noteBotAttention(groupMemberKey(member), error?.message || error)
-          reply = null // a failed turn is a pass, never a room error
+          // A failed turn is NOT a pass: the room must see that the member
+          // holding the ball hit an error, or the failure reads as silence.
+          // Post one bounded diagnostic line; the crash-recovery carve-out
+          // in the room protocol makes this exempt from the anti-spam rules.
+          const errText = String(error?.message || error || 'turn failed').trim().slice(0, 200)
+          appendGroupChatEntry(
+            group,
+            { kind: 'member', name: member.name, ...(member.remoteSource ? { source: member.connectionLabel || member.connectionId } : {}) },
+            `⚠️ @user — my last turn failed (${errText}); retrying.`,
+            thread
+          )
+          reply = null
         }
 
         // #93127: the turn may have finished AFTER a newer user send bumped
