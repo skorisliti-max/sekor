@@ -146,7 +146,7 @@ function load({ failFirstSubmitWith = null, failEverySubmitWith = null, reply = 
           return await handle(method, params)
         } finally {
           release()
-          rpcLog.push({ method, refcountAfter: refcount })
+          rpcLog.push({ method, params, refcountAfter: refcount })
           timeline.push(method)
         }
       },
@@ -257,6 +257,21 @@ test('the per-turn lease is released after the turn — refcount returns to zero
 
   assert.equal(gc.stats().refcount, 0)
   assert.equal(gc.stats().disposals, 1)
+})
+
+test('group member sessions preserve a running turn after their viewer detaches', async () => {
+  const gc = load({ reply: 'done' })
+
+  await gc.runGroupChatMemberTurn('Room', ROUTED_MEMBER, 'first', 't1', [])
+  await gc.runGroupChatMemberTurn('Room', ROUTED_MEMBER, 'second', 't2', [])
+
+  const creates = gc.rpcLog.filter(entry => entry.method === 'session.create')
+  const resumes = gc.rpcLog.filter(entry => entry.method === 'session.resume')
+
+  assert.equal(creates.length, 1)
+  assert.equal(creates[0].params.preserve_running_on_disconnect, true)
+  assert.ok(resumes.length >= 2)
+  assert.ok(resumes.every(entry => entry.params.preserve_running_on_disconnect === true))
 })
 
 test('the per-turn lease is released even when the turn fails', async () => {
