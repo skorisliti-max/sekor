@@ -87,6 +87,10 @@ def hermes_home(tmp_path, monkeypatch):
     from hermes_cli import goals
 
     goals._DB_CACHE.clear()
+    # These async behavior tests seed goals directly instead of entering
+    # through the gateway's awaited warm-up path. Construct the DB here,
+    # off-loop, so their assertions do not depend on a wall-clock grace window.
+    goals._get_session_db()
     yield home
     goals._DB_CACHE.clear()
 
