@@ -872,6 +872,10 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
                     source = (row or {}).get("source", "")
                     _tui_owns_lifecycle = not _is_gateway_owned_source(source)
                     if _tui_owns_lifecycle:
+                        # #94164: this narrow durable-row guard complements
+                        # #86662, which prevents the broader shutdown sweep;
+                        # the boundary hook and finalization latch above remain
+                        # intentionally unchanged here.
                         # #88197 Bug 1: never stamp a live session as ended.
                         # A teardown can race with a running turn (the
                         # shutdown path skips the settle join by design because
