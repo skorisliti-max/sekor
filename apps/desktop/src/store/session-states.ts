@@ -30,14 +30,17 @@ import {
   revealTreePane
 } from '@/components/pane-shell/tree/store'
 import type { WorkspaceMode } from '@/contrib/types'
+import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { stableArray } from '@/lib/stable-array'
 import { readJson, writeJson } from '@/lib/storage'
 import type { SessionInfo } from '@/types/hermes'
 
 import { $activeGatewayProfile, normalizeProfileKey } from './profile'
+import { $projectTree } from './projects'
 import { clearAllProviderWaits, clearSessionProviderWait } from './provider-wait'
 import {
   $activeSessionId,
+  $gatewayState,
   $lastReadAtBySessionId,
   $selectedStoredSessionId,
   $sessions,
@@ -729,6 +732,34 @@ if (!isSecondaryWindow()) {
   $activeGatewayProfile.subscribe(() => {
     $sessionTiles.set([...(tilesByProfile[profileKey()] ?? []), ...(tilesByProfile[BOTS_TILE_BUCKET] ?? [])])
   })
+
+  // Keep persisted tab names in sync with rename / recents refresh so a
+  // later restart still shows the current title, not the name from open.
+  $sessions.listen(() => {
+    const tiles = $sessionTiles.get()
+
+    if (tiles.length === 0) {
+      return
+    }
+
+    let next: SessionTile[] | null = null
+
+    for (let i = 0; i < tiles.length; i++) {
+      const tile = tiles[i]
+      const title = knownSessionTabTitle(tile.storedSessionId)
+
+      if (!title || title === tile.workspaceTabTitle) {
+        continue
+      }
+
+      next ??= tiles.slice()
+      next[i] = { ...tile, workspaceTabTitle: title }
+    }
+
+    if (next) {
+      saveTiles(next)
+    }
+  })
 }
 
 export function patchSessionTile(storedSessionId: string, patch: Partial<SessionTile>) {
@@ -806,11 +837,107 @@ export function storedSessionIdForRuntimeId(sessionId: string): null | string {
   return null
 }
 
+/** Title to persist on a tile so the tab strip can name it without mounting
+ *  the pane. Restored background tabs never run the resume/title-resolution
+ *  effect, so without this they stay "New session" until first click (#94167).
+ *  Prefer an explicit scope title (Bot Chat), then the recents/project row. */
+function knownSessionTabTitle(storedSessionId: string, scope?: SessionTileWorkspaceScope): string | undefined {
+  const fromScope = scope?.workspaceTabTitle?.trim()
+
+  if (fromScope) {
+    return fromScope
+  }
+
+  const match = (session: SessionInfo) => sessionMatchesStoredId(session, storedSessionId)
+
+  const row =
+    $sessions.get().find(match) ??
+    $projectTree
+      .get()
+      .flatMap(project => [
+        ...project.repos.flatMap(repo => repo.groups.flatMap(group => group.sessions)),
+        ...(project.previewSessions ?? [])
+      ])
+      .find(match)
+
+  return row ? sessionTitle(row) : undefined
+}
+
+export type SessionTileTitleLookup = (
+  storedSessionId: string,
+  ownerRoute?: SessionProfileRoute
+) => Promise<SessionInfo | undefined>
+
+function persistResolvedTileTitle(storedSessionId: string, row: SessionInfo): void {
+  const title = sessionTitle(row).trim()
+
+  // Drafts keep the live composer label. Never stamp the placeholder onto
+  // disk — that would freeze "New session" and skip SessionDraftTitle.
+  if (!title || title === NEW_SESSION_TITLE) {
+    return
+  }
+
+  const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
+
+  if (!tile || tile.workspaceTabTitle?.trim()) {
+    return
+  }
+
+  patchSessionTile(storedSessionId, { workspaceTabTitle: title })
+}
+
+/** Tiles restored from disk have no runtimeId (process-scoped) and, before
+ *  this PR, no persisted title. They never remount `openSessionTile`. */
+export function isUntitledUnrestoredTile(tile: SessionTile): boolean {
+  return !tile.runtimeId && !tile.workspaceTabTitle?.trim()
+}
+
+/** One-shot by-id fill for unrestored untitled tiles (#94167 review).
+ *
+ * Persist-on-open covers new tabs. Tiles already on disk, or opened while
+ * the recents row was uncached, still need a lookup. Prefer `ownerRoute`
+ * so a Bot/cross-profile tile does not resolve against the ambient gateway.
+ * A miss (draft / 404) leaves the composer title in charge. */
+export async function backfillUnrestoredTileTitles(lookup: SessionTileTitleLookup): Promise<void> {
+  const targets = $sessionTiles.get().filter(isUntitledUnrestoredTile)
+
+  await Promise.all(
+    targets.map(async tile => {
+      const row = await lookup(tile.storedSessionId, tile.ownerRoute).catch(() => undefined)
+
+      if (row) {
+        persistResolvedTileTitle(tile.storedSessionId, row)
+      }
+    })
+  )
+}
+
+/** Run {@link backfillUnrestoredTileTitles} once the gateway can answer by-id. */
+export function startUnrestoredTileTitleBackfill(lookup: SessionTileTitleLookup): void {
+  if (isSecondaryWindow()) {
+    return
+  }
+
+  let ran = false
+
+  const run = () => {
+    if (ran || $gatewayState.get() !== 'open') {
+      return
+    }
+
+    ran = true
+    void backfillUnrestoredTileTitles(lookup)
+  }
+
+  run()
+  $gatewayState.listen(run)
+}
+
 export function setSessionTileWorkspaceScope(storedSessionId: string, scope: SessionTileWorkspaceScope): boolean {
   const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
   const workspaceOwnerKey = scope.workspaceMode === 'bots' ? scope.workspaceOwnerKey : undefined
   const ownerRoute = scope.workspaceMode === 'bots' ? scope.ownerRoute : undefined
-  const workspaceTabTitle = scope.workspaceMode === 'bots' ? scope.workspaceTabTitle : undefined
+  const workspaceTabTitle = knownSessionTabTitle(storedSessionId, scope) ?? tile?.workspaceTabTitle
 
   if (
     !tile ||
@@ -1068,7 +1195,9 @@ export function openSessionTile(
         storedSessionId,
         workspaceMode: workspaceScope.workspaceMode,
         workspaceOwnerKey,
-        workspaceTabTitle: workspaceScope.workspaceMode === 'bots' ? workspaceScope.workspaceTabTitle : undefined
+        // Persist for Sessions as well as Bots: restored background tabs
+        // do not mount, so they cannot resolve a recents-page miss (#94167).
+        workspaceTabTitle: knownSessionTabTitle(storedSessionId, workspaceScope)
       }
     ])
     // Adoption is async via the registry — order sync runs after the move path

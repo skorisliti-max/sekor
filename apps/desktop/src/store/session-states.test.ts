@@ -9,6 +9,7 @@ import type { SessionTile } from '@/store/session-states'
 import {
   $sessionStates,
   $sessionTiles,
+  backfillUnrestoredTileTitles,
   blankDraftTile,
   focusedSessionNeedsRoute,
   focusOpenSession,
@@ -265,6 +266,92 @@ describe('SessionTile workspace scope', () => {
       workspaceMode: 'bots',
       workspaceOwnerKey: 'connection-a::default'
     })
+  })
+})
+
+describe('session tile tab titles persist without mounting (#94167)', () => {
+  afterEach(() => {
+    $activeGatewayProfile.set('default')
+    $layoutTree.set(null)
+    $selectedStoredSessionId.set(null)
+    $sessionTiles.set([])
+    setSessions([])
+  })
+
+  it('stores the recents title on open so a later recents miss still names the tab', () => {
+    setSessions([{ id: 'old-chat', title: 'Quarterly review' } as never])
+    openSessionTile('old-chat')
+
+    expect($sessionTiles.get()[0]?.workspaceTabTitle).toBe('Quarterly review')
+
+    setSessions([])
+    expect($sessionTiles.get()[0]?.workspaceTabTitle).toBe('Quarterly review')
+  })
+
+  it('keeps an explicit Bot tab title', () => {
+    openSessionTile('bot-chat', 'center', undefined, undefined, {
+      workspaceMode: 'bots',
+      workspaceOwnerKey: 'owner-a',
+      workspaceTabTitle: 'Bot Chat'
+    })
+
+    expect($sessionTiles.get()[0]?.workspaceTabTitle).toBe('Bot Chat')
+  })
+
+  it('updates the persisted title when the session is renamed in recents', () => {
+    setSessions([{ id: 'chat', title: 'Draft' } as never])
+    openSessionTile('chat')
+    setSessions([{ id: 'chat', title: 'Renamed' } as never])
+
+    expect($sessionTiles.get()[0]?.workspaceTabTitle).toBe('Renamed')
+  })
+
+  it('backfills unrestored untitled tiles by id, preferring ownerRoute', async () => {
+    const ownerRoute = { connectionId: 'conn-a', profile: 'writer' }
+
+    const lookup = vi.fn(async (id: string, route?: { connectionId: string; profile: string }) => {
+      expect(id).toBe('old-chat')
+      expect(route).toEqual(ownerRoute)
+
+      return { id: 'old-chat', title: 'Quarterly review' } as never
+    })
+
+    $sessionTiles.set([{ ownerRoute, storedSessionId: 'old-chat' }])
+
+    await backfillUnrestoredTileTitles(lookup)
+
+    expect(lookup).toHaveBeenCalledTimes(1)
+    expect($sessionTiles.get()[0]?.workspaceTabTitle).toBe('Quarterly review')
+  })
+
+  it('does not backfill drafts, live runtimes, titled tiles, or the New session placeholder', async () => {
+    const lookup = vi.fn(async (id: string) => {
+      if (id === 'draft') {
+        return undefined
+      }
+
+      if (id === 'placeholder') {
+        return { id, title: 'New session' } as never
+      }
+
+      return { id, title: 'Should not apply' } as never
+    })
+
+    $sessionTiles.set([
+      { storedSessionId: 'draft' },
+      { runtimeId: 'rt-live', storedSessionId: 'live' },
+      { storedSessionId: 'named', workspaceTabTitle: 'Kept' },
+      { storedSessionId: 'placeholder' }
+    ])
+    await backfillUnrestoredTileTitles(lookup)
+
+    expect(lookup.mock.calls.map(call => call[0])).toEqual(['draft', 'placeholder'])
+    expect($sessionTiles.get()).toEqual([
+      { storedSessionId: 'draft' },
+      { runtimeId: 'rt-live', storedSessionId: 'live' },
+      { storedSessionId: 'named', workspaceTabTitle: 'Kept' },
+      { storedSessionId: 'placeholder' }
+    ])
   })
 })
 
