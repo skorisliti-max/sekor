@@ -333,18 +333,12 @@ import {
   observeUpdaterHandoff,
   resolvePosixScriptHandoff,
   resolveStagedUpdaterBinary,
-  resolveUpdateScriptHandoff,
+  resolveWindowsUpdateTransport,
   sandboxFallbackFromEnv,
   spawnUpdaterProcess,
   stagedUpdaterSupportsPrewrittenMarker,
   wrapHandoffForDetachedConsole
 } from './updater-process'
-import {
-  formatBlockerMessage,
-  formatProbeFailedMessage,
-  scanVenvBlockers,
-  stopSafeVenvBlockers
-} from './venv-blocker-scan'
 import { fetchMarketplaceThemes, searchMarketplaceThemes } from './vscode-marketplace'
 import { createWakeIndicatorWindowController } from './wake-indicator-window'
 import { enumerateWindowsFrontToBack, enumerationFailed, readWindowBelow } from './window-below'
@@ -3158,6 +3152,50 @@ function forceKillProcessTree(pid) {
   }
 }
 
+// Kill every non-Desktop process executing from this Hermes install. Selecting
+// tree roots keeps taskkill /T authoritative across Python/Node trampolines;
+// this is target collection only, never a holder-classification gate.
+function forceKillAllHermesBackendTrees(updateRoot: string) {
+  if (!IS_WINDOWS) {
+    return
+  }
+
+  const root = `${path.resolve(updateRoot).replace(/'/g, "''").replace(/[\\/]+$/, '')}\\`
+  const desktopExecutable = path.resolve(process.execPath).replace(/'/g, "''")
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+$root = '${root}'
+$desktopExecutable = '${desktopExecutable}'
+$processes = @(Get-CimInstance Win32_Process)
+$targets = @($processes | Where-Object {
+  $executable = [string]$_.ExecutablePath
+  $_.ProcessId -ne ${process.pid} -and
+    $executable.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -and
+    -not $executable.Equals($desktopExecutable, [StringComparison]::OrdinalIgnoreCase)
+})
+$targetIds = @{}
+foreach ($target in $targets) {
+  $targetIds[[int]$target.ProcessId] = $true
+}
+foreach ($target in $targets) {
+  if (-not $targetIds.ContainsKey([int]$target.ParentProcessId)) {
+    & taskkill.exe /PID ([string]$target.ProcessId) /T /F *> $null
+  }
+}
+`
+
+  try {
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      hiddenWindowsChildOptions({ stdio: 'ignore' })
+    )
+  } catch {
+    // Each tree kill is best effort; the existing shim-unlock wait below is
+    // still the fail-closed hand-off gate.
+  }
+}
+
 function writeBackendOwnership(contents) {
   fs.mkdirSync(path.dirname(DESKTOP_BACKEND_OWNERSHIP_PATH), { recursive: true })
   const tempPath = `${DESKTOP_BACKEND_OWNERSHIP_PATH}.${process.pid}.tmp`
@@ -3546,48 +3584,35 @@ async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
       return await applyUpdatesPosixHandoff(opts)
     }
 
-    if (!updater) {
-      // No staged updater binary — this is a CLI-installed user (they ran
-      // `hermes desktop`, never the Tauri installer that self-copies
-      // hermes-setup.exe into HERMES_HOME). On Windows the repo hand-off
-      // script serves them just as well as installer users — it only needs
-      // PowerShell and the checkout — so fall through to the normal hand-off
-      // when the script exists. Only when the checkout predates the script do
-      // we surface the manual one-liner.
+    const windowsUpdateTransport = IS_WINDOWS ? resolveWindowsUpdateTransport(resolveUpdateRoot()) : null
+
+    if (windowsUpdateTransport?.kind === 'manual') {
+      // The live checkout predates the repo-owned hand-off script. Do not fall
+      // back to the frozen staged installer for an ordinary update; surface the
+      // branch-pinned CLI command instead. Bootstrap recovery still owns the
+      // staged-binary path.
       const updateRoot = resolveUpdateRoot()
+      let command = 'hermes update'
 
-      if (!resolveUpdateScriptHandoff(updateRoot)) {
-        // They DO have a working `hermes` on PATH / in the venv, so the
-        // correct path is the one-liner in their native medium. We show the
-        // EXACT command, branch-pinned to the checkout they're on — bare
-        // `hermes update` defaults to main and would silently switch a
-        // bb/gui (or any non-main) install off-branch. Mirror the GUI
-        // button's contract: append --branch <current> for non-main
-        // checkouts, keep it bare for main so the card stays clean.
-        let command = 'hermes update'
+      try {
+        const head = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: updateRoot })
+        const current = (head.stdout || '').trim()
 
-        try {
-          const head = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: updateRoot })
-          const current = (head.stdout || '').trim()
+        if (head.code === 0 && current && current !== 'HEAD') {
+          const branch = await resolveHealedBranch(updateRoot, current)
 
-          if (head.code === 0 && current && current !== 'HEAD') {
-            const branch = await resolveHealedBranch(updateRoot, current)
-
-            if (branch !== 'main') {
-              command = `hermes update --branch ${branch}`
-            }
+          if (branch !== 'main') {
+            command = `hermes update --branch ${branch}`
           }
-        } catch {
-          // Best-effort: fall back to bare `hermes update` if branch detection fails.
         }
-
-        rememberLog(`[updates] no staged updater; surfacing manual \`${command}\` for CLI install at ${updateRoot}`)
-        emitUpdateProgress({ stage: 'manual', message: command, percent: null })
-
-        return { ok: true, manual: true, command, hermesRoot: updateRoot }
+      } catch {
+        // Best-effort: fall back to bare `hermes update` if branch detection fails.
       }
 
-      rememberLog('[updates] no staged updater; using repo hand-off script for CLI install')
+      rememberLog(`[updates] no repo hand-off script; surfacing manual \`${command}\` for ${updateRoot}`)
+      emitUpdateProgress({ stage: 'manual', message: command, percent: null })
+
+      return { ok: true, manual: true, command, hermesRoot: updateRoot }
     }
 
     const handoffConflict = updateHandoffConflict(HERMES_HOME)
@@ -3632,6 +3657,7 @@ async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
     // spawn the updater. Without this the updater races a still-locked
     // hermes.exe (held by the backend child / its grandchildren) and the update
     // bricks. See releaseBackendLockForUpdate for the full failure analysis.
+    forceKillAllHermesBackendTrees(updateRoot)
     const lock = await releaseBackendLockForUpdate(updateRoot)
 
     if (!lock.unlocked) {
@@ -3650,62 +3676,12 @@ async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
       return { ok: false, error: message }
     }
 
-    // Preflight: after releasing our own backends, check for remaining
-    // Hermes processes running from this venv.  The updater normally refuses
-    // when it detects a holder, but because the updater is spawned detached
-    // with stdio:ignore, the user never sees that refusal and the update
-    // silently fails.  This preflight detects holders early and gives the
-    // user an actionable error.  Windows-only; the .pyd lock hazard is a
-    // Windows phenomenon.  ALL failures (blocked, missing python, timeout,
-    // malformed output, missing psutil) abort the handoff — never proceed
-    // to the detached updater when the venv state is unknown.
-    if (IS_WINDOWS) {
-      let scanOutcome = await scanVenvBlockers(updateRoot)
-
-      if (scanOutcome.kind === 'blocked' && opts.stopSafeBlockers) {
-        const stopResult = await stopSafeVenvBlockers(updateRoot, scanOutcome.result)
-        rememberLog(
-          `[updates] user-approved blocker cleanup: stopped=${stopResult.stopped.join(',') || 'none'} failed=${stopResult.failed.join(',') || 'none'}`
-        )
-        // Let verified process-tree termination finish unwinding wrapper shells,
-        // then make the scanner — not the stale renderer payload — authoritative.
-        await new Promise(resolve => setTimeout(resolve, 300))
-        scanOutcome = await scanVenvBlockers(updateRoot)
-      }
-
-      if (scanOutcome.kind === 'blocked') {
-        const message = formatBlockerMessage(scanOutcome.result)
-
-        rememberLog(`[updates] venv-blocked: ${scanOutcome.result.processes.length} process(es) hold the install`)
-        emitUpdateProgress({ stage: 'error', message, percent: null })
-        startHermes().catch(() => {})
-
-        return { ok: false, error: 'venv-blocked', message, blockers: scanOutcome.result.processes }
-      }
-
-      if (scanOutcome.kind === 'probe-failure') {
-        const message = formatProbeFailedMessage()
-
-        rememberLog(`[updates] venv-blocker probe failed: ${scanOutcome.error}`)
-        emitUpdateProgress({ stage: 'error', message, percent: null })
-        startHermes().catch(() => {})
-
-        return { ok: false, error: 'venv-probe-failed', message }
-      }
-    }
-
     // Detached so the updater outlives this process — it needs us GONE before
     // `hermes update` will run (the venv shim is locked while we live).
     //
-    // Prefer the repo-owned hand-off script over the staged Tauri binary.
-    // The staged binary is frozen (no self-update path) and historically runs
-    // months-stale updater logic — pre-#67369 cache resolver, pre-#74782
-    // marker adoption — producing failures that were fixed on main long ago
-    // (2026-08-09 incident). scripts/desktop-update/windows.ps1 ships WITH the
-    // checkout, so each `hermes update` refreshes the code that drives the
-    // next one. Checkouts that predate the script fall back to the binary
-    // path unchanged.
-    const scriptHandoff = resolveUpdateScriptHandoff(updateRoot)
+    // Ordinary Windows updates use only the repo-owned script. POSIX keeps its
+    // existing staged-binary route; packaged bootstrap recovery is separate.
+    const scriptHandoff = windowsUpdateTransport?.kind === 'script' ? windowsUpdateTransport.handoff : null
     let child
 
     if (scriptHandoff) {
