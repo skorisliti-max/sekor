@@ -1224,6 +1224,9 @@ def _session_has_active_delegations(sid: str, session: dict | None = None) -> bo
 # broadcast session.reclaimed, and trigger the client's auto-re-resume — a
 # reap->broadcast->resume feedback storm. Guarded by _sessions_lock.
 _pending_ws_reaps: dict[str, threading.Timer] = {}
+# A hung running turn must not park a session and a Timer chain forever.
+_WS_ORPHAN_REAP_MAX_POLLS = 60
+_ws_orphan_reap_polls: dict[str, int] = {}
 
 
 def _cancel_ws_orphan_reap(sid: str) -> None:
@@ -1238,6 +1241,7 @@ def _cancel_ws_orphan_reap(sid: str) -> None:
     """
     with _sessions_lock:
         timer = _pending_ws_reaps.pop(sid, None)
+        _ws_orphan_reap_polls.pop(sid, None)
     if timer is not None:
         try:
             timer.cancel()
@@ -1254,6 +1258,9 @@ def _schedule_ws_orphan_reap(sid: str, *, delay_s: float | None = None) -> None:
     """
     if _WS_ORPHAN_REAP_GRACE_S <= 0:
         return
+    if delay_s is None:
+        with _sessions_lock:
+            _ws_orphan_reap_polls.pop(sid, None)
 
     def _reap() -> None:
         # Serialize the orphan re-check against session.resume (which re-binds a
@@ -1277,23 +1284,37 @@ def _schedule_ws_orphan_reap(sid: str, *, delay_s: float | None = None) -> None:
             current = _sessions.get(sid)
             if current is None or not _ws_session_is_detached(current):
                 return
-            if _session_has_active_delegations(sid, current):
-                reschedule_delay = _WS_ORPHAN_REAP_GRACE_S
-            elif current.get("running"):
-                # A WebSocket detach is not a user interrupt. Desktop profile
-                # switches and transient reconnects close this transport while
-                # the user explicitly expects the turn to continue in the
-                # background. Keep the session parked and poll until its normal
-                # turn-finalization path settles; a later resume can rebind it
-                # at any point and cancels the pending reap timer.
-                reschedule_delay = _WS_ORPHAN_REAP_GRACE_S
+            if _session_has_active_delegations(sid, current) or current.get("running"):
+                with _sessions_lock:
+                    polls = _ws_orphan_reap_polls.get(sid, 0) + 1
+                    if polls > _WS_ORPHAN_REAP_MAX_POLLS:
+                        _ws_orphan_reap_polls.pop(sid, None)
+                        logger.error(
+                            "Force-reaping detached session %s after %d orphan polls; "
+                            "the running turn did not settle",
+                            sid,
+                            polls - 1,
+                        )
+                        session = _pop_session_by_id(sid)
+                    else:
+                        _ws_orphan_reap_polls[sid] = polls
+                        reschedule_delay = _WS_ORPHAN_REAP_GRACE_S
             else:
+                with _sessions_lock:
+                    _ws_orphan_reap_polls.pop(sid, None)
                 session = _pop_session_by_id(sid)
 
         if reschedule_delay is not None:
+            logger.debug(
+                "Detached session %s remains active; orphan reap poll %d/%d",
+                sid,
+                _ws_orphan_reap_polls.get(sid, 0),
+                _WS_ORPHAN_REAP_MAX_POLLS,
+            )
             _schedule_ws_orphan_reap(sid, delay_s=reschedule_delay)
             return
-        _teardown_popped_session(session, end_reason="ws_orphan_reap")
+        if session is not None:
+            _teardown_popped_session(session, end_reason="ws_orphan_reap")
 
     timer = threading.Timer(
         _WS_ORPHAN_REAP_GRACE_S if delay_s is None else max(0.0, delay_s),
@@ -1372,6 +1393,7 @@ def _close_sessions_for_transport(
                     session["transport"] = remaining[-1][1]
                     continue
                 session["transport"] = _detached_ws_transport
+                session.pop("_client_gone_interrupt_polls", None)
                 session.pop("_client_gone_interrupt_requested", None)
             detached += 1
             try:

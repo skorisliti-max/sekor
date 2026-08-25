@@ -11492,7 +11492,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     row["tool_calls"],
                     row["tool_name"],
                 )
-                first_id.setdefault(key, row["id"])
+                first_id[key] = min(first_id.get(key, row["id"]), row["id"])
                 cur = seen.get(key)
                 if cur is None or (row["active"], row["id"]) > (cur["active"], cur["id"]):
                     seen[key] = row
