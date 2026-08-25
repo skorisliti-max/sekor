@@ -4897,6 +4897,7 @@ def test_ws_orphan_reap_preserves_opted_in_running_turn_until_it_settles(monkeyp
     )
     server._sessions["bot-sid"] = session
     monkeypatch.setattr(server, "_WS_ORPHAN_REAP_GRACE_S", 0.01)
+    monkeypatch.setattr(server, "_WS_ORPHAN_INTERRUPT_REAP_MAX_POLLS", 1)
     monkeypatch.setattr(server.threading, "Timer", _Timer)
     monkeypatch.setattr(
         server,
@@ -4915,6 +4916,14 @@ def test_ws_orphan_reap_preserves_opted_in_running_turn_until_it_settles(monkeyp
 
         # A long-running Bot turn remains protected across multiple orphan
         # polls rather than receiving one delayed interrupt.
+        callbacks.pop(0)()
+        assert interrupted == []
+        assert "bot-sid" in server._sessions
+        assert len(callbacks) == 1
+
+        # The ordinary-session interrupt budget is intentionally not a hidden
+        # lifetime cap for Bot work. Only an explicit Stop (or the turn's own
+        # model/tool limits) may end a protected turn.
         callbacks.pop(0)()
         assert interrupted == []
         assert "bot-sid" in server._sessions
@@ -4972,9 +4981,12 @@ def test_prompt_submit_adopts_bot_disconnect_policy_before_turn_slot(monkeypatch
 
 
 def test_compressed_bot_tip_inherits_root_disconnect_policy(monkeypatch):
+    root_reads = []
+
     class _DB:
         def get_conversation_root(self, session_id):
             assert session_id == "tip-sid"
+            root_reads.append(session_id)
             return "root-sid"
 
         def get_session_title(self, session_id):
@@ -4995,8 +5007,11 @@ def test_compressed_bot_tip_inherits_root_disconnect_policy(monkeypatch):
     )
 
     server._sync_bot_capabilities("bot-tip", session)
+    server._sync_bot_capabilities("bot-tip", session)
 
     assert session["preserve_running_on_disconnect"] is True
+    assert session["_canonical_bot_chat"] is True
+    assert root_reads == ["tip-sid"]
 
 
 def test_non_bot_turn_keeps_default_disconnect_policy():
