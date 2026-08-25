@@ -296,12 +296,21 @@ class WecomCallbackAdapter(BasePlatformAdapter):
         try:
             # Chunk oversized content instead of silently truncating it —
             # mirrors the WeCom AI Bot adapter's send() behaviour.
+            # Plain-text msgtype does not render markdown tables in WeCom,
+            # so the simpler fence-aware base splitter is intentional here
+            # (the table-aware split_message_for_wecom is used on the
+            # markdown path in adapter.py).
             chunks = self.truncate_message(content, self.MAX_MESSAGE_LENGTH)
             last_result: Optional[SendResult] = None
-            for chunk in chunks:
+            total = len(chunks)
+            for idx, chunk in enumerate(chunks, start=1):
                 last_result = await self._send_text_once(app, touser, chunk)
                 if not last_result.success:
-                    return last_result
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: {last_result.error}",
+                        raw_response=last_result.raw_response,
+                    )
             if last_result is None:
                 return SendResult(success=False, error="nothing to send")
             return last_result

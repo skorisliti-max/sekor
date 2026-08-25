@@ -143,7 +143,13 @@ def check_wecom_requirements() -> bool:
 
 # Reserve for " (XX/XX)" chunk indicators appended to multi-chunk output
 # (mirrors BasePlatformAdapter.truncate_message's INDICATOR_RESERVE).
-_INDICATOR_RESERVE = 10
+# Wide enough for "(9999/9999)"; the base splitter's reserve of 10 only
+# covers two-digit chunk counts.
+_INDICATOR_RESERVE = 12
+
+# Real markdown headings only: "#" plus whitespace. A bare startswith("#")
+# also matches color codes and ticket ids like "#ffffff" / "#123".
+_HEADING_RE = re.compile(r"^#{1,6}\s")
 
 
 def _split_table_atom(table: str, limit: int) -> List[str]:
@@ -156,7 +162,12 @@ def _split_table_atom(table: str, limit: int) -> List[str]:
     share of body rows.
     """
     lines = table.split("\n")
-    header_lines = lines[:2] if len(lines) > 2 else lines
+    if len(lines) <= 2:
+        # Header + separator only (no body rows): nothing to split off.
+        # Returning it whole prevents an oversized 2-line table from
+        # vanishing in the packing below.
+        return [table]
+    header_lines = lines[:2]
     body = lines[2:]
     header_len = sum(len(h) for h in header_lines) + 2 * len(header_lines)
 
@@ -214,7 +225,7 @@ def split_message_for_wecom(content: str, limit: int) -> List[str]:
             if i + 1 < len(chunks):
                 lines = chunk.split("\n")
                 last = lines[-1]
-                if last.lstrip().startswith("#") and not last.strip().startswith("|"):
+                if _HEADING_RE.match(last.lstrip()) and not last.strip().startswith("|"):
                     nxt = chunks[i + 1]
                     if len(last) + 1 + len(nxt) <= pack_limit:
                         chunk = "\n".join(lines[:-1]).rstrip("\n")
@@ -1563,21 +1574,37 @@ class WeComAdapter(BasePlatformAdapter):
 
             last_response: Optional[Dict[str, Any]] = None
             last_message_id: Optional[str] = None
-            for chunk in chunks:
-                if reply_req_id:
-                    response = await self._send_reply_markdown(reply_req_id, chunk)
-                else:
-                    response = await self._send_request(
-                        APP_CMD_SEND,
-                        {
-                            "chatid": chat_id,
-                            "msgtype": "markdown",
-                            "markdown": {"content": chunk},
-                        },
+            total = len(chunks)
+            for idx, chunk in enumerate(chunks, start=1):
+                try:
+                    if reply_req_id:
+                        response = await self._send_reply_markdown(reply_req_id, chunk)
+                    else:
+                        response = await self._send_request(
+                            APP_CMD_SEND,
+                            {
+                                "chatid": chat_id,
+                                "msgtype": "markdown",
+                                "markdown": {"content": chunk},
+                            },
+                        )
+                except asyncio.TimeoutError:
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: Timeout sending message to WeCom",
+                    )
+                except Exception as exc:
+                    logger.error("[%s] Send failed: %s", self.name, exc)
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: {exc}",
                     )
                 error = self._response_error(response)
                 if error:
-                    return SendResult(success=False, error=error)
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: {error}",
+                    )
                 last_response = response
                 last_message_id = self._payload_req_id(response)
         except asyncio.TimeoutError:

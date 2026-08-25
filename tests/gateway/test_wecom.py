@@ -639,6 +639,58 @@ class TestSendChunking:
         assert "600039" in (result.error or "")
         assert calls["n"] == 2  # no further chunks after failure
 
+    @pytest.mark.asyncio
+    async def test_chunk_failure_error_names_chunk_index(self):
+        """A failed chunk must surface WHICH chunk failed, not just the
+        raw WeCom error — a 5-chunk report dying on chunk 2 needs an
+        operator-visible index."""
+        from plugins.platforms.wecom.adapter import WeComAdapter
+
+        adapter = WeComAdapter(PlatformConfig(enabled=True))
+        content = "\n".join(f"line {i}: {'y' * 60}" for i in range(100))
+        calls = {"n": 0}
+
+        async def fake_send_request(cmd, body, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return {"errcode": 600039, "errmsg": "no permission"}
+            return {"headers": {"req_id": f"req-{calls['n']}"}, "errcode": 0}
+
+        adapter._send_request = fake_send_request
+
+        result = await adapter.send("chat-1", content)
+
+        assert result.success is False
+        assert "chunk 2/" in (result.error or "")
+        assert "600039" in (result.error or "")
+        assert calls["n"] == 2  # no further chunks after failure
+
+    @pytest.mark.asyncio
+    async def test_chunk_failure_error_names_chunk_index_on_reply_path(self):
+        """Same chunk-index context on the aibot_respond_msg reply path
+        (group chats cannot use the proactive aibot_send_msg)."""
+        from plugins.platforms.wecom.adapter import WeComAdapter
+
+        adapter = WeComAdapter(PlatformConfig(enabled=True))
+        adapter._reply_req_ids["msg-1"] = "req-inbound"
+        content = "\n".join(f"line {i}: {'z' * 60}" for i in range(100))
+        calls = {"n": 0}
+
+        async def fake_send_reply_request(reply_req_id, body, cmd=None, timeout=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return {"errcode": 600039, "errmsg": "no permission"}
+            return {"headers": {"req_id": reply_req_id}, "errcode": 0}
+
+        adapter._send_reply_request = fake_send_reply_request
+
+        result = await adapter.send("group-1", content, reply_to="msg-1")
+
+        assert result.success is False
+        assert "chunk 2/" in (result.error or "")
+        assert "600039" in (result.error or "")
+        assert calls["n"] == 2  # no further chunks after failure
+
 
 class TestSplitMessageForWecom:
     """Regression: a mid-table split left the second message starting with
@@ -764,4 +816,40 @@ class TestSplitMessageForWecom:
         for row in rows:
             assert row in joined
         assert "尾部说明文字" in joined
+
+    def test_two_line_table_does_not_vanish(self):
+        """An oversized table with only header + separator (no body rows)
+        must survive: previously _split_table_atom returned [] for it (body
+        empty → nothing packed) and the whole table silently vanished."""
+        from plugins.platforms.wecom.adapter import split_message_for_wecom
+
+        header = "| " + "x" * 4100 + " |"
+        sep = "|---|"
+        table = "\n".join([header, sep])
+        assert len(table) > 4000
+
+        chunks = split_message_for_wecom(table, 4000)
+
+        assert len(chunks) >= 1
+        joined = "\n".join(chunks)
+        assert header in joined
+        assert sep in joined
+
+    @pytest.mark.parametrize("marker", ["#123", "#ffffff"])
+    def test_hash_marker_at_chunk_boundary_not_relocated(self, marker):
+        """Orphaned-heading relocation must only move real markdown
+        headings (^#{1,6} + whitespace). Lines like ticket ids (#123) or
+        color codes (#ffffff) that end a chunk must stay where they are."""
+        from plugins.platforms.wecom.adapter import split_message_for_wecom
+
+        first_para = "intro " + "x" * 3000 + "\n" + marker
+        tail = "y" * 2000
+        content = first_para + "\n\n" + tail
+        assert len(content) > 4000
+
+        chunks = split_message_for_wecom(content, 4000)
+
+        assert len(chunks) >= 2
+        assert marker in chunks[0], "marker must stay in its original chunk"
+        assert marker not in chunks[1]
 
