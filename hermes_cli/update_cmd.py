@@ -3426,6 +3426,17 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
     )
     depth_args = ["--depth", "1"] if is_shallow else []
 
+    # Bounded per-attempt fetch timeout (env-overridable) + HTTP/1.1 retry
+    # below — same contract as the apply-path fetch (#95777): on networks
+    # where HTTP/2 to the git host dead-stalls, the check must surface a
+    # bounded error instead of hanging forever.
+    try:
+        fetch_timeout_s = max(
+            1, int(os.environ.get("HERMES_GIT_FETCH_TIMEOUT") or 300)
+        )
+    except ValueError:
+        fetch_timeout_s = 300
+
     if branch == "main":
         # Probe locally (~6 ms) whether an 'upstream' remote exists at all
         # before spending a network fetch on it. Non-fork installs have no
@@ -3443,35 +3454,107 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
         fetch_result = None
         if has_upstream_remote:
             print("→ Fetching from upstream...")
-            fetch_result = subprocess.run(
-                git_cmd + ["fetch"] + depth_args + ["upstream", branch],
-                cwd=_m().PROJECT_ROOT,
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-            )
+            try:
+                fetch_result = subprocess.run(
+                    git_cmd + ["fetch"] + depth_args + ["upstream", branch],
+                    cwd=_m().PROJECT_ROOT,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=fetch_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                print("  ⚠ fetch stalled; retrying over HTTP/1.1 (#95777)")
+                try:
+                    fetch_result = subprocess.run(
+                        git_cmd + ["-c", "http.version=HTTP/1.1", "fetch"] + depth_args + ["upstream", branch],
+                        cwd=_m().PROJECT_ROOT,
+                        capture_output=True,
+                        text=True, encoding="utf-8", errors="replace",
+                        timeout=fetch_timeout_s,
+                    )
+                except subprocess.TimeoutExpired:
+                    fetch_result = subprocess.CompletedProcess(
+                        args=[],
+                        returncode=124,
+                        stderr=(
+                            "git fetch timed out twice — once over HTTP/2 "
+                            "and once over HTTP/1.1 — after a bounded wait "
+                            "each. Check proxy/VPN settings, or set "
+                            "HERMES_GIT_FETCH_TIMEOUT to adjust the "
+                            "per-attempt bound."
+                        ),
+                    )
         if fetch_result is not None and fetch_result.returncode == 0:
             upstream_exists = True
             compare_branch = f"upstream/{branch}"
         else:
             # No upstream remote, or the upstream fetch failed — use origin.
             print("→ Fetching from origin...")
-            fetch_result = subprocess.run(
-                git_cmd + ["fetch"] + depth_args + ["origin", branch],
-                cwd=_m().PROJECT_ROOT,
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-            )
+            try:
+                fetch_result = subprocess.run(
+                    git_cmd + ["fetch"] + depth_args + ["origin", branch],
+                    cwd=_m().PROJECT_ROOT,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=fetch_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                print("  ⚠ fetch stalled; retrying over HTTP/1.1 (#95777)")
+                try:
+                    fetch_result = subprocess.run(
+                        git_cmd + ["-c", "http.version=HTTP/1.1", "fetch"] + depth_args + ["origin", branch],
+                        cwd=_m().PROJECT_ROOT,
+                        capture_output=True,
+                        text=True, encoding="utf-8", errors="replace",
+                        timeout=fetch_timeout_s,
+                    )
+                except subprocess.TimeoutExpired:
+                    fetch_result = subprocess.CompletedProcess(
+                        args=[],
+                        returncode=124,
+                        stderr=(
+                            "git fetch timed out twice — once over HTTP/2 "
+                            "and once over HTTP/1.1 — after a bounded wait "
+                            "each. Check proxy/VPN settings, or set "
+                            "HERMES_GIT_FETCH_TIMEOUT to adjust the "
+                            "per-attempt bound."
+                        ),
+                    )
             upstream_exists = False
             compare_branch = f"origin/{branch}"
     else:
         # Non-default branch: compare against origin/<branch> directly.
         print("→ Fetching from origin...")
-        fetch_result = subprocess.run(
-            git_cmd + ["fetch"] + depth_args + ["origin", branch],
-            cwd=_m().PROJECT_ROOT,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-        )
+        try:
+            fetch_result = subprocess.run(
+                git_cmd + ["fetch"] + depth_args + ["origin", branch],
+                cwd=_m().PROJECT_ROOT,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=fetch_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            print("  ⚠ fetch stalled; retrying over HTTP/1.1 (#95777)")
+            try:
+                fetch_result = subprocess.run(
+                    git_cmd + ["-c", "http.version=HTTP/1.1", "fetch"] + depth_args + ["origin", branch],
+                    cwd=_m().PROJECT_ROOT,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=fetch_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                fetch_result = subprocess.CompletedProcess(
+                    args=[],
+                    returncode=124,
+                    stderr=(
+                        "git fetch timed out twice — once over HTTP/2 "
+                        "and once over HTTP/1.1 — after a bounded wait "
+                        "each. Check proxy/VPN settings, or set "
+                        "HERMES_GIT_FETCH_TIMEOUT to adjust the "
+                        "per-attempt bound."
+                    ),
+                )
         upstream_exists = False
         compare_branch = f"origin/{branch}"
 
@@ -6432,12 +6515,45 @@ def _cmd_update_impl(args, gateway_mode: bool):
             print("  (removed stale git lock(s): %s)" % ", ".join(cleared))
 
         print("→ Fetching updates...")
-        fetch_result = subprocess.run(
-            git_cmd + ["fetch", "origin", branch],
-            cwd=_m().PROJECT_ROOT,
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-        )
+        # Bounded per-attempt timeout (env-overridable) plus a one-shot
+        # HTTP/1.1 retry: git negotiates HTTP/2 by default, and on networks
+        # where HTTP/2 to the git host dead-stalls after the TLS handshake
+        # the fetch receives zero bytes forever — without the bound the
+        # updater hangs here indefinitely, and without the retry even a
+        # bounded failure would leave the user unable to update without
+        # hand-editing ``http.version`` (#95777).
+        try:
+            fetch_timeout_s = max(
+                1, int(os.environ.get("HERMES_GIT_FETCH_TIMEOUT") or 300)
+            )
+        except ValueError:
+            fetch_timeout_s = 300
+        try:
+            fetch_result = subprocess.run(
+                git_cmd + ["fetch", "origin", branch],
+                cwd=_m().PROJECT_ROOT,
+                capture_output=True,
+                text=True, encoding="utf-8", errors="replace",
+                timeout=fetch_timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            print("  ⚠ fetch stalled; retrying over HTTP/1.1 (#95777)")
+            try:
+                fetch_result = subprocess.run(
+                    git_cmd + ["-c", "http.version=HTTP/1.1", "fetch", "origin", branch],
+                    cwd=_m().PROJECT_ROOT,
+                    capture_output=True,
+                    text=True, encoding="utf-8", errors="replace",
+                    timeout=fetch_timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                _print_fetch_failure(
+                    "git fetch timed out twice — once over HTTP/2 and once "
+                    "over HTTP/1.1 — after a bounded wait each. Check "
+                    "proxy/VPN settings, or set HERMES_GIT_FETCH_TIMEOUT to "
+                    "adjust the per-attempt bound."
+                )
+                sys.exit(1)
         if fetch_result.returncode != 0:
             _print_fetch_failure(fetch_result.stderr)
             sys.exit(1)
