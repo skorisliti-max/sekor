@@ -10,6 +10,7 @@ import posixpath
 import sys
 import threading
 from pathlib import Path, PurePosixPath
+from typing import Optional
 
 from agent.file_safety import get_read_block_error
 from tools.binary_extensions import (
@@ -484,6 +485,18 @@ def _rewrite_v4a_patch_paths_for_host(
     Header patterns mirror ``patch_parser`` (``\\s*`` after ``***`` accepts the
     no-space ``***Update File:`` form) and cover ``Move File: src -> dst``.
     Only applied when *file_ops* targets the host filesystem.
+
+    .. note::
+
+        PR #90820 B3 / Round 3 — this rewriter is the LEGACY text-based
+        fallback kept for callers that still receive raw patch text. The
+        preferred path is :func:`_rewrite_v4a_operations_for_host`, which
+        operates on already-parsed ``PatchOperation`` objects so the
+        validation gate and the host-execution path consume the SAME
+        parsed identity (no double parsing of `` -> ``).
+
+    Returns the rewritten patch text (or the original text when file_ops
+    does not target the host).
     """
     if not _file_ops_uses_host_paths(file_ops):
         return patch
@@ -519,6 +532,45 @@ def _rewrite_v4a_patch_paths_for_host(
         flags=_re.MULTILINE,
     )
     return patch
+
+
+def _rewrite_v4a_operations_for_host(
+    operations: list,
+    path_to_resolved: dict,
+    file_ops,
+) -> list:
+    """Rewrite parsed V4A operations to host-resolved paths.
+
+    PR #90820 B3 / Round 3 — preferred path over
+    :func:`_rewrite_v4a_patch_paths_for_host` because it operates on
+    already-parsed ``PatchOperation`` objects: validation and host
+    execution consume the SAME parsed identity (single source of truth
+    for source/destination), so a path containing literal `` -> `` in a
+    filename can't desynchronize the two layers.
+
+    For every operation:
+
+    * ``Update`` / ``Add`` / ``Delete``: rewrite ``op.file_path`` to the
+      resolved absolute path when present in ``path_to_resolved``.
+    * ``Move``: rewrite both ``op.file_path`` (source) and ``op.new_path``
+      (destination) via the SAME ``path_to_resolved`` lookup. Whitespace
+      inside either side is preserved verbatim — the resolver never
+      re-parses `` -> ``, it consumes the already-parsed identities.
+
+    Returns the operations list (same objects, mutated in place — call
+    sites that need to keep the originals should pass a copy).
+    """
+    if not _file_ops_uses_host_paths(file_ops):
+        return operations
+
+    for op in operations:
+        if op.file_path in path_to_resolved:
+            op.file_path = path_to_resolved[op.file_path]
+        # Move ops carry a destination in op.new_path.
+        new_path = getattr(op, "new_path", None)
+        if new_path and new_path in path_to_resolved:
+            op.new_path = path_to_resolved[new_path]
+    return operations
 
 
 def _is_blocked_device_path(path: str) -> bool:
@@ -1592,6 +1644,64 @@ def _get_file_ops(task_id: str = "default") -> ShellFileOperations:
     return file_ops
 
 
+def _check_strict_workspace_destination(
+    source: str,
+    destination: str,
+) -> Optional[str]:
+    """Reject a Move whose destination lands OUTSIDE the strict workspace.
+
+    PR #90820 B3 / Round 3 — strict-readonly workers are confined to their
+    own task workspace. A Move whose source is inside the workspace but
+    whose destination escapes it would let a prompt-injected worker
+    exfiltrate files into the repo, profile, or arbitrary host paths.
+
+    Activated only when ``HERMES_KANBAN_STRICT_READONLY=1`` is in the
+    worker's env (set by ``_default_spawn(strict_readonly=True)``). For
+    non-strict callers this is a no-op.
+
+    Uses the SAME parsed destination identity that host execution would
+    consume — no regex re-parsing here (B3 single-identity contract).
+
+    Returns ``None`` when the destination is inside the strict workspace
+    or strict mode is inactive. Returns a tool-error string otherwise.
+    """
+    import os as _os
+    if _os.environ.get("HERMES_KANBAN_STRICT_READONLY") != "1":
+        return None  # non-strict: legacy behavior preserved
+    workspace = _os.environ.get("HERMES_KANBAN_WORKSPACE", "").strip()
+    if not workspace:
+        return (
+            "strict-readonly worker: HERMES_KANBAN_STRICT_READONLY=1 but "
+            "HERMES_KANBAN_WORKSPACE is unset; cannot validate the "
+            "destination against a workspace. Refusing the move."
+        )
+    # Resolve both sides via the production canonical path. The
+    # destination string we received is the same one host execution
+    # will use (single parsed identity).
+    from pathlib import Path as _P
+    try:
+        ws_root = _P(workspace).resolve(strict=False)
+        dst_root = _P(destination).resolve(strict=False)
+    except (OSError, ValueError):
+        # Unresolvable destination → refuse. A prompt-injected path with
+        # control characters or a malformed prefix cannot be evaluated;
+        # the safe choice is to deny rather than allow a partial check.
+        return (
+            f"strict-readonly worker: cannot resolve destination "
+            f"{destination!r} against workspace {workspace!r}; "
+            f"refusing the move."
+        )
+    # Containment check — same primitive kanban_db.expected_workspace_for_task uses.
+    try:
+        dst_root.relative_to(ws_root)
+    except ValueError:
+        return (
+            f"strict-readonly worker: destination {dst_root} is outside "
+            f"the authorized workspace {ws_root}. Refusing the move."
+        )
+    return None
+
+
 def clear_file_ops_cache(task_id: str = None):
     """Clear the file operations cache."""
     with _file_ops_lock:
@@ -2341,9 +2451,19 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
     if path:
         _paths_to_check.append(path)
         _content_write_paths.append(path)
+    # PR #90820 B3 / Round 3 — parse the V4A patch ONCE here so the
+    # validation gate (sensitive paths, traversal, content-write list) and
+    # the host-execution path consume the SAME parsed operation identity.
+    # Do not independently re-parse " -> " in three layers.
+    _parsed_v4a_ops: list = []
+    _v4a_parse_error: Optional[str] = None
     if mode == "patch" and patch:
-        import re as _re
+        from tools import patch_parser
+        _parsed_v4a_ops, _v4a_parse_error = patch_parser.parse_v4a_patch(patch)
+        if _v4a_parse_error:
+            return tool_error(f"V4A parse error: {_v4a_parse_error}")
         from tools.path_security import has_traversal_component
+
         def _reject_v4a_traversal(v4a_path: str) -> str | None:
             # V4A path headers come from patch CONTENT, not the explicit
             # ``path=`` arg — so they're more attacker-influenceable (skill
@@ -2362,29 +2482,39 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                 )
             return None
 
-        # ``\s*`` (not ``\s+``) after ``***`` matches patch_parser leniency:
-        # it accepts ``***Update File:`` with no space after the asterisks
-        # (patch_parser.py uses ``\*\*\*\s*Update\s+File:``). Requiring a space
-        # here let a no-space header parse + apply while skipping this check.
-        for _m in _re.finditer(r'^\*\*\*\s*(Update|Add|Delete)\s+File:\s*(.+)$', patch, _re.MULTILINE):
-            _op = _m.group(1)
-            v4a_path = _m.group(2).strip()
-            _err = _reject_v4a_traversal(v4a_path)
-            if _err:
-                return _err
-            _paths_to_check.append(v4a_path)
-            if _op in ("Update", "Add"):
-                _content_write_paths.append(v4a_path)
-        # ``*** Move File: src -> dst`` is a valid V4A op (patch_parser.py:114)
-        # but was never extracted, so a Move targeting /etc/crontab skipped the
-        # sensitive-path pre-check. Check BOTH endpoints, and run them through
-        # the same ``..`` traversal rejection as the other headers.
-        for _m in _re.finditer(r'^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$', patch, _re.MULTILINE):
-            for v4a_path in (_m.group(1).strip(), _m.group(2).strip()):
+        # Iterate the parsed operations. Each carries BOTH identity
+        # fields (``file_path`` always; ``new_path`` for Move) so we don't
+        # have to split " -> " ourselves — that's the B3 contract.
+        from tools.patch_parser import OperationType as _OpType
+        for _op in _parsed_v4a_ops:
+            _op_value = _op.operation.value if hasattr(_op.operation, "value") else str(_op.operation)
+            if _op_value == "move":
+                # Both endpoints get the same validation pass.
+                for v4a_path in (_op.file_path, _op.new_path or ""):
+                    if not v4a_path:
+                        continue
+                    _err = _reject_v4a_traversal(v4a_path)
+                    if _err:
+                        return _err
+                    _paths_to_check.append(v4a_path)
+                # PR #90820 B3 / Round 3: strict-workspace gate. If the
+                # destination escapes the strict workspace, deny the
+                # entire Move BEFORE any filesystem mutation. This uses
+                # the SAME parsed destination identity host execution
+                # would consume (B3 single-identity).
+                _strict_err = _check_strict_workspace_destination(
+                    _op.file_path, _op.new_path or ""
+                )
+                if _strict_err:
+                    return tool_error(_strict_err)
+            else:
+                v4a_path = _op.file_path
                 _err = _reject_v4a_traversal(v4a_path)
                 if _err:
                     return _err
                 _paths_to_check.append(v4a_path)
+                if _op_value in ("update", "add"):
+                    _content_write_paths.append(v4a_path)
     for _p in _paths_to_check:
         sensitive_err = _check_sensitive_path(_p, task_id)
         if sensitive_err:
@@ -2465,15 +2595,16 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
             elif mode == "patch":
                 if not patch:
                     return tool_error("patch content required")
-                # Rewrite V4A headers to the resolved absolute paths so the
-                # shell layer patches the exact files the tool layer resolved
-                # (locked/reported). Without this a relative header re-resolves
-                # against the shell's cwd, which can differ from the workspace
-                # (git-worktree cwd bug) — landing the edit elsewhere.
-                patch_for_ops = _rewrite_v4a_patch_paths_for_host(
-                    patch, _path_to_resolved, file_ops
+                # PR #90820 B3 / Round 3 — the parsed V4A operations were
+                # already produced at the top of patch_tool (single source
+                # of truth). Rewrite each operation's host-resolved paths
+                # using the SAME parsed identities — no text re-parsing of
+                # " -> " here. Validation identity == execution identity.
+                _rewrite_v4a_operations_for_host(
+                    _parsed_v4a_ops, _path_to_resolved, file_ops
                 )
-                result = file_ops.patch_v4a(patch_for_ops)
+                from tools.patch_parser import apply_v4a_operations
+                result = apply_v4a_operations(_parsed_v4a_ops, file_ops)
             else:
                 return tool_error(f"Unknown mode: {mode}")
 

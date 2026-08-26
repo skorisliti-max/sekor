@@ -150,16 +150,43 @@ class TestPatchHandler:
 
     @patch("tools.file_tools._get_file_ops")
     def test_patch_mode_calls_patch_v4a(self, mock_get):
+        """Round-3 B3 — patch_tool dispatches V4A through the parsed
+        ``apply_v4a_operations`` path (single parsed identity). The
+        legacy ``file_ops.patch_v4a`` shim is no longer called.
+
+        We mock the underlying primitives ``apply_v4a_operations``
+        calls (``read_file_raw`` + ``write_file``) and assert the
+        returned ``PatchResult`` serializes to a success dict.
+        """
+        from types import SimpleNamespace
+
         mock_ops = MagicMock()
-        result_obj = MagicMock()
-        result_obj.to_dict.return_value = {"status": "ok", "operations": 1}
-        mock_ops.patch_v4a.return_value = result_obj
+        # ``read_file_raw`` returns a ReadResult-shaped object. The
+        # validation phase reads ``.error`` and ``.content``; pass a
+        # SimpleNamespace so ``content`` is a real ``str`` that can be
+        # split, joined, and ``str.replace``d by the simulator.
+        mock_ops.read_file_raw.return_value = SimpleNamespace(
+            error=None, content="old line\n"
+        )
+        mock_ops.write_file.return_value = SimpleNamespace(error=None)
+        mock_ops.delete_file.return_value = SimpleNamespace(error=None)
+        mock_ops.move_file.return_value = SimpleNamespace(error=None)
         mock_get.return_value = mock_ops
 
         from tools.file_tools import patch_tool
-        result = json.loads(patch_tool(mode="patch", patch="*** Begin Patch\n..."))
-        assert result["status"] == "ok"
-        mock_ops.patch_v4a.assert_called_once()
+        patch_text = (
+            "*** Begin Patch\n"
+            "*** Update File: /tmp/f.py\n"
+            "@@ -1 +1 @@\n"
+            "-old line\n"
+            "+new line\n"
+            "*** End Patch\n"
+        )
+        result = json.loads(patch_tool(mode="patch", patch=patch_text))
+        assert result["success"] is True
+        # Confirm the dispatch went through the new primitive path,
+        # not the legacy ``file_ops.patch_v4a`` shim.
+        assert not mock_ops.patch_v4a.called
 
 
     @patch("tools.file_tools._get_file_ops")
@@ -263,11 +290,28 @@ class TestPatchSensitivePathExtraction:
 
     @patch("tools.file_tools._get_file_ops")
     def test_patch_move_safe_paths_not_blocked(self, mock_get):
-        """Safe Move operations should still reach the file_ops dispatch."""
+        """Safe Move operations should still reach the file_ops dispatch.
+
+        Round-3 B3 — the move now flows through ``parse_v4a_patch`` →
+        ``apply_v4a_operations`` → ``file_ops.move_file``. The legacy
+        ``file_ops.patch_v4a`` shim is no longer the dispatch surface;
+        we assert against the underlying ``move_file`` primitive.
+        """
+        from types import SimpleNamespace
+
         mock_ops = MagicMock()
-        result_obj = MagicMock()
-        result_obj.to_dict.return_value = {"status": "ok"}
-        mock_ops.patch_v4a.return_value = result_obj
+        # ``move_file`` returns a WriteResult-shaped object; the apply
+        # phase only reads ``.error`` to decide success.
+        mock_ops.move_file.return_value = SimpleNamespace(error=None)
+
+        def _fake_read(path):
+            # Source path: file exists. Destination path: file does NOT
+            # exist (the validation phase rejects an overwriting move).
+            if path == "/tmp/a.txt":
+                return SimpleNamespace(error=None, content="hello")
+            return SimpleNamespace(error="file not found", content=None)
+
+        mock_ops.read_file_raw.side_effect = _fake_read
         mock_get.return_value = mock_ops
 
         from tools.file_tools import patch_tool
@@ -278,7 +322,8 @@ class TestPatchSensitivePathExtraction:
         )
         result = json.loads(patch_tool(mode="patch", patch=patch_text))
         assert "error" not in result
-        mock_ops.patch_v4a.assert_called_once()
+        # The dispatch went through move_file (the new V4A apply path).
+        mock_ops.move_file.assert_called_once_with("/tmp/a.txt", "/tmp/b.txt")
 
 
 class TestSearchHandler:
