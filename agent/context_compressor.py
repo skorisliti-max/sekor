@@ -4994,6 +4994,20 @@ This compaction should PRIORITISE preserving all information related to the focu
             }
             if self.summary_model:
                 call_kwargs["model"] = self.summary_model
+
+            # ── Conditionally apply a summarizer output cap ─────────────────
+            # When the compression summarizer falls back to the main model (no
+            # dedicated aux provider, or provider==custom), cap its output at
+            # self.max_tokens (the configured model.max_tokens, e.g. 32000) so
+            # it never requests ~65K of output from a model already near its
+            # context ceiling.  When a dedicated auxiliary provider is in use
+            # (not fallback), leave max_tokens unset so the full output budget
+            # stays available for thorough summaries.
+            _fallback_to_main = not self.summary_model or getattr(
+                self, "provider", ""
+            ) == "custom"
+            if _fallback_to_main and self.max_tokens is not None:
+                call_kwargs["max_tokens"] = self.max_tokens
             _aux_provider = ""
             _aux_model = self.summary_model or ""
             _aux_context = None
@@ -5041,9 +5055,18 @@ This compaction should PRIORITISE preserving all information related to the focu
             else:
                 message = response.choices[0].message
             if isinstance(message, dict):
-                content = message.get("content")
+                content = message.get("content") or message.get("reasoning_content")
             else:
                 content = getattr(message, "content", message)
+                # Some OpenAI-compatible backends (Qwen thinking models, DeepSeek R1)
+                # return their output in ``reasoning_content`` (or an empty string in
+                # ``content``). Fall back to ``reasoning_content`` so those models
+                # produce a usable summary instead of triggering the "empty content"
+                # RuntimeError and setting a compression-failure cooldown (#15892).
+                if not content or not isinstance(content, str) or not content.strip():
+                    rc = getattr(message, "reasoning_content", None)
+                    if rc and isinstance(rc, str) and rc.strip():
+                        content = rc
             # Handle cases where content is not a string (e.g., dict from llama.cpp)
             if not isinstance(content, str):
                 content = str(content) if content else ""
