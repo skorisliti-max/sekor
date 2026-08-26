@@ -6,10 +6,43 @@ vi.mock('@/lib/media', () => ({
   downloadGatewayMediaFile: vi.fn()
 }))
 
+vi.mock('@/lib/desktop-fs', () => ({
+  copyTextToClipboard: vi.fn(),
+  createDesktopDirectory: vi.fn(),
+  isDesktopFsRemoteMode: vi.fn(() => false),
+  renameDesktopPath: vi.fn(),
+  revealDesktopPath: vi.fn(),
+  trashDesktopPath: vi.fn()
+}))
+
 const media = await import('@/lib/media')
 const downloadGatewayMediaFile = vi.mocked(media.downloadGatewayMediaFile)
+const desktopFs = await import('@/lib/desktop-fs')
+const createDesktopDirectory = vi.mocked(desktopFs.createDesktopDirectory)
 
-const { downloadRemoteFile, shouldOfferRemoteFileDownload } = await import('./file-actions')
+const { downloadRemoteFile, executeNewFolder, shouldOfferNewFolder, shouldOfferRemoteFileDownload } =
+  await import('./file-actions')
+
+describe('shouldOfferNewFolder', () => {
+  it('is only for local directories', () => {
+    expect(shouldOfferNewFolder(true, false)).toBe(true)
+    expect(shouldOfferNewFolder(false, false)).toBe(false)
+    expect(shouldOfferNewFolder(true, true)).toBe(false)
+  })
+})
+
+describe('executeNewFolder', () => {
+  beforeEach(() => {
+    createDesktopDirectory.mockReset()
+  })
+
+  it('creates a folder through the native bridge', async () => {
+    createDesktopDirectory.mockResolvedValue('/repo/docs')
+
+    await expect(executeNewFolder('/repo', 'docs')).resolves.toBe('/repo/docs')
+    expect(createDesktopDirectory).toHaveBeenCalledWith('/repo', 'docs')
+  })
+})
 
 describe('shouldOfferRemoteFileDownload', () => {
   it('is only for files on a remote backend', () => {
