@@ -174,6 +174,46 @@ describe('useSessionTileDelegate resumeTile', () => {
     expect(requestGateway).not.toHaveBeenCalled()
   })
 
+  it('refreshes a warm binding when a background sender requires the complete transcript', async () => {
+    setSessions([row({ id: 'stored-chat-z', profile: 'default' })])
+    const persisted = { id: 'persisted-user', role: 'user', content: 'Earlier task' }
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValueOnce({
+      messages: [persisted],
+      session_id: 'stored-chat-z'
+    } as never)
+
+    const state = {
+      busy: true,
+      messages: [{ id: 'user-new', role: 'user', parts: [{ type: 'text', text: 'New task' }] }],
+      storedSessionId: 'stored-chat-z'
+    }
+
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-chat-z', 'runtime-chat-z']]) }
+    const sessionStateByRuntimeIdRef = { current: new Map([['runtime-chat-z', state]]) }
+
+    const updateSessionState = vi.fn((runtimeId: string, updater: (current: typeof state) => typeof state) => {
+      const next = updater(sessionStateByRuntimeIdRef.current.get(runtimeId)!)
+      sessionStateByRuntimeIdRef.current.set(runtimeId, next)
+
+      return next
+    })
+
+    renderTile(vi.fn(async () => ({}) as never), {
+      runtimeIdByStoredSessionIdRef,
+      sessionStateByRuntimeIdRef,
+      updateSessionState
+    })
+
+    const runtimeId = await sessionTileDelegate()!.resumeTile('stored-chat-z', { refreshTranscript: true })
+
+    expect(runtimeId).toBe('runtime-chat-z')
+    expect(getLatestSessionMessages).toHaveBeenCalledWith('stored-chat-z', 'default')
+    expect(sessionStateByRuntimeIdRef.current.get('runtime-chat-z')!.messages).toEqual(
+      expect.arrayContaining([expect.objectContaining({ role: 'user' }), expect.objectContaining({ id: 'user-new' })])
+    )
+  })
+
   it('falls through to a real resume when the warm binding has no transcript (post-wake empty tile)', async () => {
     // Sleep/wake regression: a released/stale cached state (messages: []) must
     // NOT satisfy the warm path — reusing it re-bound the tile to a dead
