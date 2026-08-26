@@ -10,6 +10,11 @@ import pytest
 from hermes_cli.main import cmd_update, PROJECT_ROOT
 
 
+def _completed_process(returncode: int = 0):
+    """A minimal CompletedProcess stand-in for mocked subprocess.run calls."""
+    return subprocess.CompletedProcess(args=[], returncode=returncode)
+
+
 def _make_run_side_effect(branch="main", verify_ok=True, commit_count="0"):
     """Build a side_effect function for subprocess.run that simulates git commands."""
 
@@ -374,6 +379,133 @@ class TestCmdUpdateBranchFallback:
         post_update_step.assert_called_once_with()
         captured = capsys.readouterr()
         assert "Already up to date!" not in captured.out
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_upstream_pull_failure_exits_nonzero(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """A failed upstream pull must abort the update with a non-zero exit.
+
+        Complements test_fork_upstream_sync_that_moves_head_runs_post_update_steps
+        (#73679, the *successful* sync path). This is the inverse: when
+        ``_sync_with_upstream_if_needed`` reports failure (a failed fetch or
+        ``pull --ff-only`` — e.g. the fork diverged and cannot fast-forward),
+        the run must NOT fall through to the "Already up to date!" no-op with
+        exit 0. Otherwise Desktop / CI read exit 0, report "update complete",
+        and the user never learns the pull failed and HEAD never advanced.
+        """
+        from hermes_cli import main as hm
+
+        mock_run.side_effect = _make_run_side_effect(
+            branch="main", verify_ok=True, commit_count="0"
+        )
+
+        with patch.object(
+            hm,
+            "_get_origin_url",
+            return_value="https://github.com/example/hermes-agent.git",
+        ), patch.object(
+            hm, "_sync_with_upstream_if_needed", return_value=False
+        ) as sync_mock:
+            with pytest.raises(SystemExit) as exit_info:
+                cmd_update(mock_args)
+
+        # Non-zero exit: the failed pull is reported as a failure, not success.
+        assert exit_info.value.code == 1
+        sync_mock.assert_called_once()
+        captured = capsys.readouterr()
+        # The no-op success message must NOT appear on a failed pull.
+        assert "Already up to date!" not in captured.out
+        assert "Update failed" in captured.out
+
+    def test_sync_returns_false_only_on_pull_failure(self, tmp_path):
+        """Unit-test the bool mapping of _sync_with_upstream_if_needed directly.
+
+        Callers now branch on these exact semantics, so each return path is
+        pinned: only a failed ``pull --ff-only`` maps to False; fetch
+        failures, declined prompts, and fork-ahead preserves map to True.
+        """
+        from hermes_cli.update_cmd import _sync_with_upstream_if_needed
+
+        git_cmd = ["git"]
+        pull_error = subprocess.CalledProcessError(128, ["git", "pull"])
+        with patch(
+            "hermes_cli.update_cmd._has_upstream_remote", return_value=True
+        ) as has_upstream, patch(
+            "hermes_cli.update_cmd._should_skip_upstream_prompt", return_value=True
+        ), patch(
+            "hermes_cli.update_cmd.subprocess.run"
+        ) as mock_run, patch(
+            "hermes_cli.update_cmd._count_commits_between", return_value=0
+        ), patch(
+            "hermes_cli.update_cmd._sync_fork_with_upstream", return_value=True
+        ):
+            # Up-to-date fork → True (nothing to do).
+            mock_run.return_value = _completed_process()
+            assert _sync_with_upstream_if_needed(git_cmd, tmp_path) is True
+            has_upstream.assert_called_once()
+
+            # Fetch failure → True (skipped convenience; HEAD untouched).
+            mock_run.side_effect = [subprocess.CalledProcessError(1, ["git", "fetch"])]
+            assert _sync_with_upstream_if_needed(git_cmd, tmp_path) is True
+
+            # Fork ahead of upstream → True (preserve local commits).
+            mock_run.side_effect = None
+            mock_run.return_value = _completed_process()
+            with patch(
+                "hermes_cli.update_cmd._count_commits_between",
+                side_effect=[3, 0],  # origin_ahead=3, upstream_ahead=0
+            ):
+                assert _sync_with_upstream_if_needed(git_cmd, tmp_path) is True
+
+            # Pull --ff-only failure → False (the one failed-update case).
+            # Fetch must succeed FIRST (call #1), then the pull (call #2) fails.
+            with patch(
+                "hermes_cli.update_cmd._count_commits_between",
+                side_effect=[0, 5],  # origin_ahead=0, upstream_ahead=5
+            ):
+                mock_run.side_effect = [_completed_process(), pull_error]
+                assert _sync_with_upstream_if_needed(git_cmd, tmp_path) is False
+
+    @patch("shutil.which", return_value=None)
+    @patch("subprocess.run")
+    def test_fork_upstream_pull_failure_exits_nonzero_second_call_site(
+        self, mock_run, _mock_which, mock_args, capsys
+    ):
+        """Same failure contract at the post-dependency-sync call site.
+
+        The second ``is_fork`` sync runs after the regular update path. A
+        False there must abort via the same helper so both flows print an
+        identical message (#73679 covers its success counterpart).
+        """
+        from hermes_cli import main as hm
+
+        # commit_count="1" skips the commit_count == 0 early-return block so
+        # the run reaches the SECOND call site after dependency bookkeeping.
+        mock_run.side_effect = _make_run_side_effect(
+            branch="main", verify_ok=True, commit_count="1"
+        )
+
+        with patch.object(
+            hm,
+            "_get_origin_url",
+            return_value="https://github.com/example/hermes-agent.git",
+        ), patch.object(
+            hm, "_sync_with_upstream_if_needed", return_value=False
+        ), patch.object(
+            hm,
+            "_reload_updated_runtime_modules",
+            side_effect=SystemExit(0),
+        ) as post_update_step:
+            with pytest.raises(SystemExit) as exit_info:
+                cmd_update(mock_args)
+
+        assert exit_info.value.code == 1
+        post_update_step.assert_not_called()
+        captured = capsys.readouterr()
+        assert "Already up to date!" not in captured.out
+        assert "Update failed" in captured.out
 
     def test_update_non_interactive_runs_safe_config_migrations(self, mock_args, capsys):
         """Dashboard/web updates apply non-interactive migrations before restart."""

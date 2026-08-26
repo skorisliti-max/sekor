@@ -2391,7 +2391,24 @@ def _sync_fork_with_upstream(git_cmd: list[str], cwd: Path) -> bool:
     except Exception:
         return False
 
-def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
+def _abort_on_failed_upstream_sync() -> None:
+    """Abort the update after a FAILED upstream pull (never returns).
+
+    Called by both call sites in ``_cmd_update_impl`` when
+    ``_sync_with_upstream_if_needed()`` returned False — i.e. the fork was
+    strictly behind upstream and the ``pull --ff-only`` that should have
+    advanced the checkout did not. Without this guard the run falls through
+    to "Already up to date!" with exit 0 (#73108's inverse). The message
+    lives here once so the gateway and CLI flows cannot drift apart.
+    """
+    print()
+    print("❌ Update failed: could not pull from upstream.")
+    print("   Resolve manually, then re-run the update:")
+    print("     git pull upstream main")
+    sys.exit(1)
+
+
+def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> bool:
     """Check if fork is behind upstream and sync if safe.
 
     This implements the fork upstream sync logic:
@@ -2399,13 +2416,24 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
     - Compare origin/main with upstream/main
     - If origin/main is strictly behind upstream/main, pull from upstream
     - Try to sync fork back to origin if possible
+
+    Returns True when the sync completed or was intentionally skipped
+    (nothing to do, fork ahead, up to date, push-to-fork failure after a
+    successful pull, or a failed fetch/remote-setup — in those cases nothing
+    was pulled and HEAD is untouched, so the regular origin/main update path
+    still runs). Returns False only when a ``pull --ff-only upstream main``
+    that should have advanced the checkout FAILED — so callers can surface a
+    non-zero exit instead of reporting the update as successful. See #73108
+    for the sibling bug where a *successful* upstream sync was misreported as
+    "Already up to date!"; this is the inverse — a *failed* pull must not be
+    misreported as success.
     """
     has_upstream = _has_upstream_remote(git_cmd, cwd)
 
     if not has_upstream:
         # Check if user previously declined
         if _should_skip_upstream_prompt():
-            return
+            return True
 
         # Ask user if they want to add upstream
         print()
@@ -2429,13 +2457,19 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
                 has_upstream = True
             else:
                 print("  ✗ Failed to add upstream remote. Skipping upstream sync.")
-                return
+                # A missing upstream remote is an optional convenience: the
+                # checkout itself is healthy and nothing was pulled, so this
+                # is a skipped feature rather than a failed update — same
+                # class as the user-declined path below. Returning False here
+                # would misreport "could not pull from upstream" for a pure
+                # remote-setup problem.
+                return True
         else:
             print(
                 "  Skipped. Run 'git remote add upstream https://github.com/NousResearch/hermes-agent.git' to add later."
             )
             _mark_skip_upstream_prompt()
-            return
+            return True
 
     # Fetch upstream main only. This sync compares upstream/main with
     # origin/main, so there's no reason to pull every upstream ref — and a bare
@@ -2449,9 +2483,13 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
             capture_output=True,
             check=True,
         )
-    except subprocess.CalledProcessError:
-        print("  ✗ Failed to fetch upstream. Skipping upstream sync.")
-        return
+    except subprocess.CalledProcessError as exc:
+        logger.debug("Upstream fetch failed: %s", exc)
+        print("  ✗ Could not fetch upstream (network unreachable or remote unavailable).")
+        print("    Skipping the upstream sync this run; your checkout is unchanged.")
+        # Nothing was pulled and HEAD is untouched — a skipped convenience,
+        # not a failed update. The regular origin/main update path still runs.
+        return True
 
     # Compare origin/main with upstream/main
     origin_ahead = _count_commits_between(git_cmd, cwd, "upstream/main", "origin/main")
@@ -2460,8 +2498,10 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
     )
 
     if origin_ahead < 0 or upstream_ahead < 0:
-        print("  ✗ Could not compare branches. Skipping upstream sync.")
-        return
+        print("  ✗ Could not compare origin/main with upstream/main (offline or rate-limited).")
+        print("    Skipping the upstream sync this run; your checkout is unchanged.")
+        # Same class as the fetch failure: nothing pulled, HEAD untouched.
+        return True
 
     # If origin/main has commits not on upstream, don't trample
     if origin_ahead > 0:
@@ -2470,12 +2510,12 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
         print("  Skipping upstream sync to preserve your changes.")
         print("  If you want to merge upstream changes, run:")
         print("    git pull upstream main")
-        return
+        return True
 
     # If upstream is not ahead, fork is up to date
     if upstream_ahead == 0:
         print("  ✓ Fork is up to date with upstream")
-        return
+        return True
 
     # origin/main is strictly behind upstream/main (can fast-forward)
     print()
@@ -2488,11 +2528,12 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
             cwd=cwd,
             check=True,
         )
-    except subprocess.CalledProcessError:
+    except subprocess.CalledProcessError as exc:
+        logger.debug("Upstream pull failed: %s", exc)
         print(
             "  ✗ Failed to pull from upstream. You may need to resolve conflicts manually."
         )
-        return
+        return False
 
     print("  ✓ Updated from upstream")
 
@@ -2505,6 +2546,11 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path) -> None:
             "  ℹ Got updates from upstream but couldn't push to fork (no write access?)"
         )
         print("    Your local repo is updated, but your fork on GitHub may be behind.")
+
+    # The pull succeeded — the checkout advanced. Failing to push the fork
+    # back to origin is a warning, not an update failure, so this path is a
+    # success from the caller's exit-code perspective.
+    return True
 
 def _invalidate_update_cache():
     """Delete the update-check cache for ALL profiles so no banner
@@ -6418,7 +6464,15 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # date!" and verified nothing).
         if commit_count == 0 and is_fork and branch == "main":
             pre_sync_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
-            _m()._sync_with_upstream_if_needed(git_cmd, _m().PROJECT_ROOT)
+            sync_ok = _m()._sync_with_upstream_if_needed(git_cmd, _m().PROJECT_ROOT)
+            if not sync_ok:
+                # The upstream pull FAILED. #73108/#73679 fixed the inverse
+                # (a *successful* sync misreported as "Already up to date!");
+                # here a *failed* pull must not be reported as a successful
+                # no-op update — the checkout did not advance. sys.exit(1)
+                # because return values from this impl are not propagated to
+                # the process exit code.
+                _abort_on_failed_upstream_sync()
             post_sync_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
             if pre_sync_sha and post_sync_sha and pre_sync_sha != post_sync_sha:
                 synced_count = _count_commits_between(
@@ -6832,7 +6886,12 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
         # Fork upstream sync logic (only for main branch on forks)
         if is_fork and branch == "main":
-            _m()._sync_with_upstream_if_needed(git_cmd, _m().PROJECT_ROOT)
+            if not _m()._sync_with_upstream_if_needed(git_cmd, _m().PROJECT_ROOT):
+                # A failed upstream pull must abort with a non-zero exit so
+                # Desktop / CI / the command-boundary receipt record a failure
+                # instead of a successful update (see the function docstring
+                # and #73108 for the sibling misreport).
+                _abort_on_failed_upstream_sync()
 
         # Reinstall Python dependencies. Prefer .[all], but if one optional extra
         # breaks on this machine, keep base deps and reinstall the remaining extras
