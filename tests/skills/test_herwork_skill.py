@@ -1,4 +1,4 @@
-"""Cairo must reach the text that actually renders, not just the styles.
+"""HerWork skill: Cairo must reach the text that renders, not just the styles.
 
 A style-only pass reports success while a deliverable comes out half-Cairo
 and half-Calibri: a run carrying DIRECT formatting (its own ``w:rFonts``,
@@ -10,6 +10,7 @@ These tests assert the rendered-font contract on real Document/Presentation
 objects, since that is the only thing a reader of the file sees.
 """
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -134,3 +135,89 @@ def test_style_pptx_descends_into_groups_and_notes(arabic_style):
     assert _pptx_cs(grouped) == font, "text inside a group must be reached"
     assert _pptx_cs(deep) == font, "recursion must be depth-unbounded"
     assert _pptx_cs(note) == font, "notes ship with the deliverable"
+
+
+# ── Font resolution and skill metadata: stdlib only, so these run in the
+#    hermetic CI env, where python-docx/pptx are absent and every test above
+#    skips.
+
+
+def test_find_font_ttf_prefers_the_exact_family_over_a_lookalike(
+    arabic_style, tmp_path, monkeypatch
+):
+    """``CairoPlay-Regular.ttf`` must never win over ``Cairo-Regular.ttf``.
+
+    Google Fonts ships several families whose names start with "Cairo"; a
+    plain glob sorted by name picks the wrong one and the deliverable comes
+    out in a display face.
+    """
+    fonts = tmp_path / "fonts"
+    (fonts / "nested").mkdir(parents=True)
+    for name in ("CairoPlay-Regular.ttf", "Cairo-Bold.ttf"):
+        (fonts / name).write_bytes(b"")
+    (fonts / "nested" / "Cairo-Regular.ttf").write_bytes(b"")
+
+    monkeypatch.setattr(arabic_style, "_font_dirs", lambda: [fonts])
+
+    assert Path(arabic_style.find_font_ttf()).name.startswith("Cairo-")
+
+
+def test_find_font_ttf_raises_with_an_install_hint(arabic_style, tmp_path, monkeypatch):
+    monkeypatch.setattr(arabic_style, "_font_dirs", lambda: [tmp_path / "nope"])
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        arabic_style.find_font_ttf()
+
+    message = str(excinfo.value)
+    assert arabic_style.FONT in message
+    assert "fonts.google.com" in message
+
+
+def test_font_dirs_cover_every_declared_platform(arabic_style, monkeypatch):
+    """The skill declares linux/macos/windows — the lookup must match.
+
+    Windows font roots come from the environment, so a missing WINDIR must
+    still yield the default location rather than nothing.
+    """
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.delenv("WINDIR", raising=False)
+    defaults = [str(p) for p in arabic_style._font_dirs()]
+
+    assert any("/usr/share/fonts" in p for p in defaults)
+    assert any("Library/Fonts" in p for p in defaults)
+    assert any("Windows" in p and "Fonts" in p for p in defaults)
+
+    monkeypatch.setenv("LOCALAPPDATA", "/x/AppData/Local")
+    assert any("/x/AppData/Local" in str(p) for p in arabic_style._font_dirs())
+
+
+def test_monospace_styles_are_matched_by_substring(arabic_style):
+    assert arabic_style._is_monospace_style("Source Code")
+    assert arabic_style._is_monospace_style("HTML Preformatted")
+    assert arabic_style._is_monospace_style("Macro Text")
+    assert not arabic_style._is_monospace_style("Heading 4")
+    assert not arabic_style._is_monospace_style(None)
+
+
+def test_skill_md_matches_the_authoring_standards():
+    """CONTRIBUTING's HARDLINE rules that are mechanically checkable."""
+    skill_md = _SCRIPT.parents[1] / "SKILL.md"
+    text = skill_md.read_text(encoding="utf-8")
+
+    description = re.search(r"^description: (.*)$", text, re.MULTILINE).group(1)
+    assert len(description) <= 60, f"description is {len(description)} chars"
+    assert description.endswith(".")
+    assert "herwork" not in description.lower(), "don't repeat the skill name"
+
+    headings = re.findall(r"^## (.+)$", text, re.MULTILINE)
+    required = [
+        "When to Use",
+        "Prerequisites",
+        "How to Run",
+        "Quick Reference",
+        "Procedure",
+        "Pitfalls",
+        "Verification",
+    ]
+    positions = [headings.index(h) for h in required]  # raises if one is missing
+    assert positions == sorted(positions), "sections must keep the modern order"
