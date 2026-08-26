@@ -120,7 +120,7 @@ VIDEO_GENERATE_SCHEMA: Dict[str, Any] = {
                         },
                         "image_url": {
                             "type": "string",
-                            "description": "Keyframe image URL or local path.",
+                            "description": "Public HTTPS URL or data URL for the keyframe image.",
                         },
                     },
                     "required": ["frame_index", "image_url"],
@@ -217,7 +217,6 @@ VIDEO_GENERATE_SCHEMA: Dict[str, Any] = {
                 ),
             },
         },
-        "required": ["prompt"],
     },
 }
 
@@ -370,23 +369,33 @@ def _normalize_reference_images(value: Any) -> Optional[List[str]]:
 
 
 def _normalize_keyframes_arg(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """Normalize keyframes without silently changing the requested modality."""
     if value is None:
         return None
-    if not isinstance(value, list):
-        return None
+    if not isinstance(value, list) or not value:
+        raise ValueError("keyframes must be a non-empty list")
+    if len(value) > 10:
+        raise ValueError("at most 10 keyframes are supported")
+
     out: List[Dict[str, Any]] = []
+    seen: set[int] = set()
     for item in value:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("each keyframe must be an object with frame_index and image_url")
         url = item.get("image_url") or item.get("url")
         if not isinstance(url, str) or not url.strip():
-            continue
+            raise ValueError("each keyframe needs image_url")
         try:
             index = int(item.get("frame_index"))
         except (TypeError, ValueError):
-            continue
+            raise ValueError("each keyframe needs an integer frame_index") from None
+        if index < 0:
+            raise ValueError("frame_index must be >= 0")
+        if index in seen:
+            raise ValueError(f"duplicate keyframe frame_index {index}")
+        seen.add(index)
         out.append({"frame_index": index, "image_url": url.strip()})
-    return out or None
+    return out
 
 
 def _handle_video_generate(args: Dict[str, Any], **_kw: Any) -> str:
@@ -394,7 +403,10 @@ def _handle_video_generate(args: Dict[str, Any], **_kw: Any) -> str:
     image_url = (args.get("image_url") or "").strip() or None
     end_image_url = (args.get("end_image_url") or "").strip() or None
     draft_cache_url = (args.get("draft_cache_url") or "").strip() or None
-    keyframes = _normalize_keyframes_arg(args.get("keyframes"))
+    try:
+        keyframes = _normalize_keyframes_arg(args.get("keyframes"))
+    except ValueError as exc:
+        return tool_error(str(exc))
     reference_image_urls = _normalize_reference_images(args.get("reference_image_urls"))
     task_id = _kw.get("task_id")
 
@@ -616,10 +628,19 @@ def _build_dynamic_video_schema() -> Dict[str, Any]:
         models = []
 
     active_model = configured_model or provider.default_model()
-    model_meta = next(
-        (m for m in models if isinstance(m, dict) and m.get("id") == active_model),
-        {},
-    )
+
+    def _matches_active_model(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("id") == active_model:
+            return True
+        aliases = entry.get("aliases")
+        return (
+            isinstance(aliases, (list, tuple, set))
+            and active_model in aliases
+        )
+
+    model_meta = next((m for m in models if _matches_active_model(m)), {})
 
     backend_label = provider.display_name
     line = f"\nActive backend: {backend_label}"
@@ -644,7 +665,7 @@ def _build_dynamic_video_schema() -> Dict[str, Any]:
             "- supports both text-to-video (omit image_url) and "
             "image-to-video (pass image_url) — routes automatically"
         )
-    if "keyframes" in effective_modalities or active_model == "flux-3":
+    if "keyframes" in effective_modalities:
         parts.append(
             "- FLUX 3 extras: keyframes=[{frame_index,image_url}] (needs duration); "
             "end_image_url with image_url for first/last frame; draft=true for "
