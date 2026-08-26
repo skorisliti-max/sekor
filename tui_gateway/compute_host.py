@@ -532,15 +532,31 @@ class ComputeHost:
         sid = str(frame.get("sid") or "")
         key = str(frame.get("session_key") or sid)
         profile_home = str(frame.get("profile_home") or "")
+        profile_incarnation = str(frame.get("profile_incarnation") or "") or None
         with server._sessions_lock:
             session = server._sessions.get(sid)
-            if session is not None and server._profile_home_rejected(
-                profile_home or session.get("profile_home")
+            expected_incarnation = (
+                session.get("profile_incarnation")
+                if session is not None
+                else profile_incarnation
+            )
+            effective_home = profile_home or (
+                session.get("profile_home") if session is not None else None
+            )
+            if server._profile_home_rejected(
+                effective_home,
+                expected_incarnation,
             ):
                 raise FileNotFoundError(
-                    f"Profile home is missing or being deleted: "
-                    f"{profile_home or session.get('profile_home')}"
+                    f"Profile incarnation is stale or home is missing or being deleted: "
+                    f"{effective_home}"
                 )
+            if (
+                session is not None
+                and profile_incarnation is not None
+                and expected_incarnation != profile_incarnation
+            ):
+                raise FileNotFoundError("Compute-host frame belongs to a stale profile incarnation")
         if session is not None:
             session["transport"] = self._transport
             if frame.get("cols") is not None:
@@ -571,7 +587,10 @@ class ComputeHost:
                 # server._sessions[sid] (via _init_session, or the fallback dict
                 # in the except below), so the agent is the right owner; a
                 # _make_agent that RAISES is the one path where nothing takes it.
-                session_db = SessionDB(db_path=Path(profile_home) / "state.db")
+                session_db = SessionDB(
+                    db_path=Path(profile_home) / "state.db",
+                    expected_profile_incarnation=profile_incarnation,
+                )
                 owns_db = True
             agent = server._make_agent(
                 sid,
@@ -613,6 +632,7 @@ class ComputeHost:
                     session_db=session_db,
                     source=frame.get("source"),
                     profile_home=profile_home or None,
+                    profile_incarnation=profile_incarnation,
                 )
             finally:
                 reset_transport(token)
@@ -621,7 +641,10 @@ class ComputeHost:
             # unavailable, keep a minimal host-owned session rather than failing
             # the turn after the expensive agent build succeeded.
             with server._sessions_lock:
-                if server._profile_home_rejected(profile_home or None):
+                if server._profile_home_rejected(
+                    profile_home or None,
+                    profile_incarnation,
+                ):
                     with contextlib.suppress(Exception):
                         agent.close()
                     raise
@@ -648,6 +671,7 @@ class ComputeHost:
                     "source": server._sanitize_client_source(frame.get("source")),
                     "transport": self._transport,
                     "profile_home": profile_home or None,
+                    "profile_incarnation": profile_incarnation,
                 }
         session = server._sessions[sid]
         session["transport"] = self._transport
