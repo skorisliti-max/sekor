@@ -242,7 +242,6 @@ import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
 import { resolvePackageUpdate } from './package-update'
 import {
   createParentStartMarkerResolver,
-  electronProcessStartMarker,
   parentWatchdogEnv
 } from './parent-process-identity'
 import { registerPetOverlayIpc } from './pet-overlay-ipc'
