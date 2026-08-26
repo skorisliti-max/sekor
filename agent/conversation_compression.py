@@ -1301,6 +1301,44 @@ def _rebind_durable_transcript_revision(
         )
 
 
+def _bind_committed_projection_with_revision(
+    agent: Any,
+    committed_result: Any,
+    runtime_prefix: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Atomically bind the model projection and revision of a committed segment."""
+    if not (isinstance(committed_result, tuple) and len(committed_result) == 2):
+        raise RuntimeError("committed compression projection is not revision-aware")
+    projection, revision = committed_result
+    if not isinstance(projection, list):
+        raise RuntimeError("committed compression projection is not a message list")
+    from hermes_state import DurableTranscriptRevision
+
+    if not isinstance(revision, DurableTranscriptRevision):
+        raise RuntimeError("committed compression revision is unavailable")
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+
+    runtime_projection = []
+    for index, message in enumerate(projection):
+        if not isinstance(message, dict):
+            runtime_projection.append(message)
+            continue
+        runtime_message = (
+            runtime_prefix[index]
+            if runtime_prefix is not None
+            and index < len(runtime_prefix)
+            and isinstance(runtime_prefix[index], dict)
+            else None
+        )
+        clean = runtime_message.copy() if runtime_message is not None else {}
+        clean.update(message)
+        clean.pop(_DB_PERSISTED_MARKER, None)
+        clean.pop("timestamp", None)
+        runtime_projection.append(clean)
+    agent._durable_transcript_revision = revision
+    return runtime_projection
+
+
 def _adopt_live_compression_child(
     agent: Any,
     session_db: Any,
@@ -2960,6 +2998,7 @@ def compress_context(
 
     _activity_heartbeat: Optional[_CompressionActivityHeartbeat] = None
     messages_before_compression = None
+    append_only_snapshot_growth = False
     try:
         if _lock_holder is not None:
             _candidate_refresher = _CompressionLockLeaseRefresher(
@@ -3014,12 +3053,40 @@ def compress_context(
                         expected_revision=expected_revision,
                         observed_revision=observed_revision,
                     )
-                if expected_revision is not None and expected_revision != observed_revision:
-                    raise CompressionSnapshotStaleError(
-                        session_id=_lock_sid,
-                        expected_revision=expected_revision,
-                        observed_revision=observed_revision,
+                if expected_revision != observed_revision:
+                    # Appends after the authenticated snapshot are safe: the
+                    # watermark transaction preserves them verbatim. Prove the
+                    # summarized prefix itself is unchanged before classifying
+                    # the drift as append-only; deletion/rewrite still fails.
+                    prefix_revision = revision_loader(
+                        _lock_db,
+                        _lock_sid,
+                        max_message_id=expected_revision.max_active_message_id,
                     )
+                    append_only_growth = (
+                        prefix_revision == expected_revision
+                        and observed_revision.active_message_count
+                        >= expected_revision.active_message_count
+                        and observed_revision.max_active_message_id
+                        >= expected_revision.max_active_message_id
+                    )
+                    if append_only_growth:
+                        append_only_snapshot_growth = True
+                        _commit_watermark = (
+                            expected_revision.max_active_message_id
+                        )
+                        logger.info(
+                            "compression snapshot advanced by append-only tail; "
+                            "preserving rows after watermark=%s (session=%s)",
+                            _commit_watermark,
+                            _lock_sid,
+                        )
+                    else:
+                        raise CompressionSnapshotStaleError(
+                            session_id=_lock_sid,
+                            expected_revision=expected_revision,
+                            observed_revision=observed_revision,
+                        )
 
         # Notify external memory provider before compression discards context.
         # The provider's on_pre_compress() may return a string of insights it
@@ -3504,6 +3571,7 @@ def compress_context(
             agent._cached_system_prompt = new_system_prompt
 
         _session_commit_succeeded = False
+        _durable_commit_published = False
         split_status = "not_applicable"
         if agent._session_db:
             split_status = "pending"
@@ -3646,7 +3714,7 @@ def compress_context(
                         PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY,
                     )
 
-                    agent._session_db.archive_and_compact(
+                    _committed_projection = agent._session_db.archive_and_compact(
                         agent.session_id,
                         compressed,
                         model_config_patch={
@@ -3659,11 +3727,13 @@ def compress_context(
                         expected_revision=getattr(
                             agent, "_durable_transcript_revision", None
                         ),
+                        with_projection_revision=True,
                     )
-                    _rebind_durable_transcript_revision(
+                    _durable_commit_published = True
+                    compressed = _bind_committed_projection_with_revision(
                         agent,
-                        agent._session_db,
-                        agent.session_id,
+                        _committed_projection,
+                        runtime_prefix=compressed,
                     )
                     split_status = "in_place_committed"
                     # Reset the flush identity set so the next turn's appends are
@@ -3744,43 +3814,28 @@ def compress_context(
                         raise RuntimeError(
                             f"Compression parent already ended: {old_session_id}"
                         )
-                    # Foreign-tail ceiling (#75316): the flush below writes OUR
-                    # OWN input transcript to the parent — those rows are
-                    # already represented in the compacted handoff and must
-                    # not be cloned into the child. Everything at or below
-                    # this MAX(id) but above the start-watermark is a foreign
-                    # concurrent append; everything above it is our flush.
-                    try:
-                        _foreign_tail_ceiling = (
-                            agent._session_db.get_active_message_watermark(
-                                agent.session_id
-                            )
-                        )
-                    except Exception:
-                        # Without a trustworthy ceiling the clone could
-                        # duplicate the handoff — fall back to historical
-                        # behavior (no tail preservation this rotation).
-                        _foreign_tail_ceiling = None
                     _expected_parent_revision = getattr(
                         agent, "_durable_transcript_revision", None
                     )
+                    _own_flush_message_ids: Tuple[int, ...] = ()
                     try:
-                        agent._flush_messages_to_session_db(
+                        _rotation_flush_result = agent._flush_messages_to_session_db(
                             messages,
                             conversation_history=persisted_history,
                         )
-                        _rebind_durable_transcript_revision(
-                            agent,
-                            agent._session_db,
-                            agent.session_id,
-                        )
-                        # Fence the exact parent state after our own audit flush.
-                        # The publisher compares this full revision inside the
-                        # closure/child transaction, while watermark_ceiling
-                        # still excludes those already-summarized flush rows
-                        # from the concurrent-tail clone.
-                        _expected_parent_revision = getattr(
-                            agent, "_durable_transcript_revision", None
+                        if append_only_snapshot_growth and _rotation_flush_result is True:
+                            _flushed_revision = getattr(
+                                agent, "_durable_transcript_revision", None
+                            )
+                            if _flushed_revision is not None:
+                                agent._persist_user_message_idx = (
+                                    _flushed_revision.active_message_count
+                                )
+                        _own_flush_message_ids = tuple(
+                            int(message_id)
+                            for message_id in getattr(
+                                agent, "_last_flush_inserted_message_ids", ()
+                            )
                         )
                     except Exception:
                         pass  # best-effort — don't block compression on a flush error
@@ -3804,7 +3859,7 @@ def compress_context(
                         f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_"
                         f"{uuid.uuid4().hex[:6]}"
                     )
-                    agent._session_db.publish_compression_child(
+                    _committed_projection = agent._session_db.publish_compression_child(
                         parent_session_id=old_session_id,
                         child_session_id=new_session_id,
                         source=agent.platform
@@ -3817,19 +3872,17 @@ def compress_context(
                         profile_name=_profile_for_child,
                         compression_lock_holder=_lock_holder,
                         require_compression_lease=_lock_holder is not None,
-                        watermark=(
-                            _commit_watermark
-                            if _foreign_tail_ceiling is not None
-                            else None
-                        ),
-                        watermark_ceiling=_foreign_tail_ceiling,
+                        watermark=_commit_watermark,
+                        exclude_parent_message_ids=_own_flush_message_ids,
                         expected_parent_revision=_expected_parent_revision,
+                        with_projection_revision=True,
                     )
+                    _durable_commit_published = True
                     agent.session_id = new_session_id
-                    _rebind_durable_transcript_revision(
+                    compressed = _bind_committed_projection_with_revision(
                         agent,
-                        agent._session_db,
-                        new_session_id,
+                        _committed_projection,
+                        runtime_prefix=compressed,
                     )
                     try:
                         from gateway.session_context import set_current_session_id
@@ -3938,6 +3991,24 @@ def compress_context(
                     observed_revision=e.observed_revision,
                 ) from e
             except Exception as e:
+                if _durable_commit_published:
+                    # The DB transaction is already authoritative. Returning
+                    # the old projection would fabricate a rollback and may
+                    # let a later fence archive unseen concurrent rows. Fail
+                    # closed so the next turn reloads the committed segment.
+                    agent._durable_transcript_revision = None
+                    _compression_made_progress = False
+                    split_status = "committed_projection_unavailable"
+                    logger.error(
+                        "Compression committed but its active projection could "
+                        "not be loaded (session=%s): %s",
+                        agent.session_id or "?",
+                        e,
+                    )
+                    _release_lock()
+                    raise CompressionCommitFailedError(
+                        agent.session_id or ""
+                    ) from e
                 # Any durable commit failure invalidates the generated compacted
                 # projection. Restore the exact pre-compression in-memory state
                 # in both rotation and in-place modes and stop the turn; otherwise
