@@ -882,7 +882,25 @@ def _finalize_session(session: dict | None, end_reason: str = "tui_close") -> No
                     source = (row or {}).get("source", "")
                     _tui_owns_lifecycle = not _is_gateway_owned_source(source)
                     if _tui_owns_lifecycle:
-                        db.end_session(session_id, end_reason)
+                        # #94164: this narrow durable-row guard complements
+                        # #86662, which prevents the broader shutdown sweep;
+                        # the boundary hook and finalization latch above remain
+                        # intentionally unchanged here.
+                        # #88197 Bug 1: never stamp a live session as ended.
+                        # A teardown can race with a running turn (the
+                        # shutdown path skips the settle join by design because
+                        # the process is exiting). Stamping ended_at then makes
+                        # later compression rotation abort on the "parent
+                        # already ended" guard. Leave the row live; the turn's
+                        # own finalization, a later resume (reopen_session),
+                        # or the startup orphan sweep closes it when done.
+                        _mid_turn = bool(session.get("running"))
+                        if not _mid_turn:
+                            _run_thread = session.get("_run_thread")
+                            if _run_thread is not None and _run_thread.is_alive():
+                                _mid_turn = True
+                        if not _mid_turn:
+                            db.end_session(session_id, end_reason)
         except Exception:
             pass
 
