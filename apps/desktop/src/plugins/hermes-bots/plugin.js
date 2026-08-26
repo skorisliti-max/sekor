@@ -1620,7 +1620,12 @@ async function relayAgentsOn(connection) {
     return profiles
       .map(profile => ({
         profile: String(profile?.name || ''),
-        handle: botHandle(profile?.name, profile),
+        // The mention tag, not the raw handle: a renamed profile's roster row
+        // carries the same slug autocomplete inserts and attribution stamps
+        // (display_name "CTO" → cto), while mentionNameForms' reserved list
+        // keeps a profile renamed "Hermes" from claiming @hermes. Falls back
+        // to botHandle's canonical form when no friendly name is set.
+        handle: botMentionTag(profile),
         connection_id: connection.id,
         connection_label: label,
         title: String(profile?.ui_meta?.['hermes-bots']?.title || profile?.display_name || ''),
