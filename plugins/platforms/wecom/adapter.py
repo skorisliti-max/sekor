@@ -59,7 +59,13 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
 
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.helpers import MessageDeduplicator
+from gateway.platforms.helpers import (
+    MessageDeduplicator,
+    greedy_pack_blocks,
+    is_table_atom,
+    split_markdown_atoms,
+    text_ends_with_table_row,
+)
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -135,6 +141,113 @@ def check_wecom_requirements() -> bool:
     return AIOHTTP_AVAILABLE and HTTPX_AVAILABLE
 
 
+# Reserve for " (XX/XX)" chunk indicators appended to multi-chunk output
+# (mirrors BasePlatformAdapter.truncate_message's INDICATOR_RESERVE).
+# Wide enough for "(9999/9999)"; the base splitter's reserve of 10 only
+# covers two-digit chunk counts.
+_INDICATOR_RESERVE = 12
+
+# Real markdown headings only: "#" plus whitespace. A bare startswith("#")
+# also matches color codes and ticket ids like "#ffffff" / "#123".
+_HEADING_RE = re.compile(r"^#{1,6}\s")
+
+
+def _split_table_atom(table: str, limit: int) -> List[str]:
+    """Split an oversized GFM table into multiple tables, each self-rendering.
+
+    WeCom only renders a ``|...|`` block as a table when its first two lines
+    are the header row and the separator row. A mid-table split (what a
+    plain line-based splitter does) turns the continuation into literal pipe
+    text. So each part repeats the original header + separator before its
+    share of body rows.
+    """
+    lines = table.split("\n")
+    if len(lines) <= 2:
+        # Header + separator only (no body rows): nothing to split off.
+        # Returning it whole prevents an oversized 2-line table from
+        # vanishing in the packing below.
+        return [table]
+    header_lines = lines[:2]
+    body = lines[2:]
+    header_len = sum(len(h) for h in header_lines) + 2 * len(header_lines)
+
+    parts: List[str] = []
+    current: List[str] = []
+    current_len = header_len
+    for row in body:
+        row_len = len(row) + 1
+        if current and current_len + row_len > limit:
+            parts.append("\n".join(header_lines + current))
+            current = []
+            current_len = header_len
+        current.append(row)
+        current_len += row_len
+    if current:
+        parts.append("\n".join(header_lines + current))
+    return parts
+
+
+def split_message_for_wecom(content: str, limit: int) -> List[str]:
+    """Split long markdown into WeCom-safe chunks (table- and fence-aware).
+
+    The base ``truncate_message()`` splitter only understands code fences:
+    a split landing inside a markdown table leaves the second chunk starting
+    with bare ``|...|`` data rows and no header row, which WeCom renders as
+    literal pipe text — the exact symptom that broke the DB storage report's
+    AWS section. This splitter keeps every table contiguous within one
+    message, or splits oversized tables by repeating their header on every
+    part, so each delivered message renders standalone.
+
+    Returns a single-element list when *content* already fits *limit*.
+    """
+    if len(content) <= limit:
+        return [content]
+
+    pack_limit = limit - _INDICATOR_RESERVE  # headroom for " (XX/XX)"
+
+    def _overflow(block: str) -> List[str]:
+        if is_table_atom(block):
+            return _split_table_atom(block, pack_limit)
+        # Headroom so the "(i/N)" indicator appended below can't push a
+        # chunk past the platform limit.
+        return BasePlatformAdapter.truncate_message(block, pack_limit)
+
+    atoms = split_markdown_atoms(content)
+    chunks = greedy_pack_blocks(atoms, pack_limit, overflow=_overflow)
+
+    # Cosmetic fix: when a split lands right after a heading, the heading is
+    # left orphaned at the end of the head chunk ("### AWS … (1/2)") while
+    # its section content opens the next one. Move the trailing heading to
+    # the next chunk when it still fits the limit.
+    if len(chunks) > 1:
+        moved: List[str] = []
+        for i, chunk in enumerate(chunks):
+            if i + 1 < len(chunks):
+                lines = chunk.split("\n")
+                last = lines[-1]
+                if _HEADING_RE.match(last.lstrip()) and not last.strip().startswith("|"):
+                    nxt = chunks[i + 1]
+                    if len(last) + 1 + len(nxt) <= pack_limit:
+                        chunk = "\n".join(lines[:-1]).rstrip("\n")
+                        chunks[i + 1] = last + "\n" + nxt
+            moved.append(chunk)
+        chunks = [c for c in moved if c.strip()]
+
+    if len(chunks) > 1:
+        total = len(chunks)
+        tagged: List[str] = []
+        for i, chunk in enumerate(chunks):
+            indicator = f"({i + 1}/{total})"
+            if text_ends_with_table_row(chunk):
+                # Appending inline would extend the last table row with a
+                # stray cell — put the indicator on its own paragraph.
+                tagged.append(f"{chunk}\n\n{indicator}")
+            else:
+                tagged.append(f"{chunk} {indicator}")
+        chunks = tagged
+    return chunks
+
+
 def _coerce_list(value: Any) -> List[str]:
     """Coerce config values into a trimmed string list."""
     if value is None:
@@ -169,6 +282,12 @@ class WeComAdapter(BasePlatformAdapter):
 
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     SUPPORTS_MESSAGE_EDITING = False
+    # send() chunks oversized content via split_message_for_wecom() so
+    # replies longer than the 4000-char WeCom markdown limit arrive as
+    # multiple messages instead of being silently truncated. Declaring the
+    # flag also makes gateway/delivery.py skip its own truncation of cron
+    # output and hand the full payload to the adapter.
+    splits_long_messages = True
     # Threshold for detecting WeCom client-side message splits.
     # When a chunk is near the 4000-char limit, a continuation is almost certain.
     _SPLIT_THRESHOLD = 3900
@@ -1428,11 +1547,24 @@ class WeComAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        """Send markdown to a WeCom chat via proactive ``aibot_send_msg``."""
+        """Send markdown to a WeCom chat via proactive ``aibot_send_msg``.
+
+        Content longer than ``MAX_MESSAGE_LENGTH`` (4000 chars) is split
+        into multiple messages via ``split_message_for_wecom()`` (table-
+        and fence-aware, with ``(1/N)`` indicators) instead of being
+        silently truncated. When a reply req_id is available every chunk
+        is sent as an ``aibot_respond_msg`` reply frame — WeCom AI Bots
+        cannot initiate ``aibot_send_msg`` in group chats (errcode
+        600039), so the reply path is the only one that works everywhere.
+        """
         del metadata
 
         if not chat_id:
             return SendResult(success=False, error="chat_id is required")
+        if not content:
+            return SendResult(success=False, error="content is empty")
+
+        chunks = split_message_for_wecom(content, self.MAX_MESSAGE_LENGTH)
 
         try:
             reply_req_id = self._reply_req_id_for_message(reply_to)
@@ -1440,31 +1572,51 @@ class WeComAdapter(BasePlatformAdapter):
             if not reply_req_id and chat_id in self._last_chat_req_ids:
                 reply_req_id = self._last_chat_req_ids[chat_id]
 
-            if reply_req_id:
-                response = await self._send_reply_markdown(reply_req_id, content)
-            else:
-                response = await self._send_request(
-                    APP_CMD_SEND,
-                    {
-                        "chatid": chat_id,
-                        "msgtype": "markdown",
-                        "markdown": {"content": content[:self.MAX_MESSAGE_LENGTH]},
-                    },
-                )
+            last_response: Optional[Dict[str, Any]] = None
+            last_message_id: Optional[str] = None
+            total = len(chunks)
+            for idx, chunk in enumerate(chunks, start=1):
+                try:
+                    if reply_req_id:
+                        response = await self._send_reply_markdown(reply_req_id, chunk)
+                    else:
+                        response = await self._send_request(
+                            APP_CMD_SEND,
+                            {
+                                "chatid": chat_id,
+                                "msgtype": "markdown",
+                                "markdown": {"content": chunk},
+                            },
+                        )
+                except asyncio.TimeoutError:
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: Timeout sending message to WeCom",
+                    )
+                except Exception as exc:
+                    logger.error("[%s] Send failed: %s", self.name, exc)
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: {exc}",
+                    )
+                error = self._response_error(response)
+                if error:
+                    return SendResult(
+                        success=False,
+                        error=f"chunk {idx}/{total} failed: {error}",
+                    )
+                last_response = response
+                last_message_id = self._payload_req_id(response)
         except asyncio.TimeoutError:
             return SendResult(success=False, error="Timeout sending message to WeCom")
         except Exception as exc:
             logger.error("[%s] Send failed: %s", self.name, exc)
             return SendResult(success=False, error=str(exc))
 
-        error = self._response_error(response)
-        if error:
-            return SendResult(success=False, error=error)
-
         return SendResult(
             success=True,
-            message_id=self._payload_req_id(response) or uuid.uuid4().hex[:12],
-            raw_response=response,
+            message_id=last_message_id or uuid.uuid4().hex[:12],
+            raw_response=last_response,
         )
 
     async def send_image(
