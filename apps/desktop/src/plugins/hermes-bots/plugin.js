@@ -16,6 +16,7 @@
  */
 
 import * as sdk from '@hermes/plugin-sdk'
+import { botProfileIdentity, slugifyProfileName } from './profile-name.mjs'
 import {
   atom,
   Button,
@@ -6398,11 +6399,7 @@ function GatewayKindGlyph({ className, kind }) {
 }
 
 function slugify(value) {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 64)
+  return slugifyProfileName(value)
 }
 
 /** Flatten markdown syntax out of a one-line roster preview so rows read
@@ -10108,7 +10105,7 @@ function CreateAgentDialog({ open, onClose, roster }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
 
-  const slug = slugify(name)
+  const { slug, title: botTitle } = botProfileIdentity(name, title)
   const valid = slug.length > 0 && NAME_RE.test(slug)
   // Once the draft profile is materialized (Capabilities tab / MCP setup) it
   // shows up in the roster — its OWN slug must not read as "taken".
@@ -10244,7 +10241,7 @@ function CreateAgentDialog({ open, onClose, roster }) {
         return null
       }
 
-      const descriptionText = [title, description].filter(Boolean).join(' — ')
+      const descriptionText = [botTitle, description].filter(Boolean).join(' — ')
 
       await requestForTarget('profiles.create', {
         name: slug,
@@ -10259,7 +10256,7 @@ function CreateAgentDialog({ open, onClose, roster }) {
         // profile, so refreshes can't invalidate each other. Older gateways
         // ignore the param and copy — still functional, just forked.
         share_auth: shareAuth,
-        soul: composeSoul({ name: slug, title, description, roster, customSoul: soul }),
+        soul: composeSoul({ name: slug, title: botTitle, description, roster, customSoul: soul }),
         ...(model.trim() && provider.trim() ? { model: model.trim(), provider: provider.trim() } : {})
       })
 
@@ -10298,7 +10295,7 @@ function CreateAgentDialog({ open, onClose, roster }) {
           color,
           image,
           imageKind: image ? 'photo' : 'shape',
-          title: title.trim(),
+          title: botTitle,
           created: Date.now()
         }
 
@@ -10312,7 +10309,7 @@ function CreateAgentDialog({ open, onClose, roster }) {
           /* older remote gateway */
         }
       } else {
-        saveBotMeta(slug, { shape, color, image, imageKind: image ? 'photo' : 'shape', title: title.trim(), created: Date.now() })
+        saveBotMeta(slug, { shape, color, image, imageKind: image ? 'photo' : 'shape', title: botTitle, created: Date.now() })
       }
 
       queryClient.invalidateQueries({ queryKey: ROSTER_KEY })
