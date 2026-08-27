@@ -1771,8 +1771,12 @@ SKILL_MANAGE_SCHEMA = {
         "live. Good skills: a self-contained trigger in the description's "
         "first 57 chars ('Use when <trigger>. <one-line behavior>.'), "
         "numbered steps with exact commands, pitfalls, verification (see "
-        "skill_view() for format). Confirm with the user before "
-        "create/delete."
+        "skill_view() for format). When creating a skill, record only the "
+        "requirements it actually used under `metadata.hermes` as "
+        "`requires_tools`, `requires_toolsets`, and `requires_plugins`; "
+        "Collective Wisdom uses these declarations to prefill the reviewed "
+        "System Specification and never installs dependencies automatically. "
+        "Confirm with the user before create/delete."
     ),
     "parameters": {
         "type": "object",
