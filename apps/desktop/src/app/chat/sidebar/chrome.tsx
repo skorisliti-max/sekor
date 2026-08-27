@@ -44,7 +44,9 @@ const rowInset = cn(rowPadX, rowGap, 'flex h-full min-w-0 items-center self-stre
 // Windows is ~1.33em — gets shaved. 1.35 leaves room; the shell still owns
 // row height, so the extra leading just centers.
 export const SIDEBAR_TRUNCATED_LEADING = 'leading-[1.35]' as const
-const rowLabel = cn('min-w-0 truncate text-[0.8125rem] text-(--ui-text-secondary)', SIDEBAR_TRUNCATED_LEADING)
+// Labels are neutral by default: session titles opt into two-line clamping,
+// while project labels retain their explicit one-line truncation.
+const rowLabel = 'min-w-0 text-[0.8125rem] text-(--ui-text-secondary)'
 
 /** Inbox-style card (workspace + age, title + preview, model + size). */
 export const SIDEBAR_ROW_CARD_MIN_H = 'min-h-[3.375rem]' as const
@@ -132,7 +134,7 @@ export function SidebarRowLink({
 }: React.ComponentProps<'button'> & { labelClassName?: string }) {
   return (
     <RowButton className={cn('min-w-0 shrink bg-transparent p-0 text-left', className)} {...props}>
-      <span className={cn(rowLabel, labelClassName)}>{children}</span>
+      <span className={cn(rowLabel, 'truncate leading-none', labelClassName)}>{children}</span>
     </RowButton>
   )
 }
