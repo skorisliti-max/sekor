@@ -3980,6 +3980,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             )
             attempt_request_client["value"] = request_client
             last_chunk_time["t"] = time.time()
+            # For stream.perf TTFT measurement: the HTTP request-sent moment.
+            # create() is a synchronous call that initiates the connection
+            # internally, so this is the instant just before the request goes
+            # out. Consumed via the on_stream_delta hook payload, keeping
+            # agent-side request preparation out of TTFT.
+            agent._current_request_sent_at = time.time()
             agent._touch_activity("waiting for provider response (streaming)")
             return request_client.chat.completions.create(**stream_kwargs)
 
@@ -4107,6 +4113,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 _diag["chunks"] = int(_diag.get("chunks", 0)) + 1
                 if _diag.get("first_chunk_at") is None:
                     _diag["first_chunk_at"] = last_chunk_time["t"]
+                    # First-chunk arrival moment (includes the reasoning first
+                    # pack): stream.perf measures real TTFT = first token −
+                    # request sent from it, so the reasoning phase is not
+                    # excluded (reasoning models emit their first text delta far
+                    # later than the first chunk).
+                    agent._current_first_chunk_at = last_chunk_time["t"]
                 # Approximate byte size from the chunk's delta payload —
                 # exact wire bytes aren't exposed by the SDK. A full
                 # repr() per chunk was 5.5-8.8 µs of pure CPU on the

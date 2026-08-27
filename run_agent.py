@@ -6995,6 +6995,20 @@ class AIAgent:
                 **self._stream_hook_base_payload(),
                 delta=text,
                 kind="text",
+                # First-token / rate measurement needs an accurate token arrival
+                # timestamp. Observer callbacks are dispatched through an async
+                # queue (worker thread), so the callback wall-clock time is
+                # unreliable — record the timestamp here, on the synchronous
+                # token path, and ship it in the payload.
+                delta_at=time.time(),
+                # HTTP request-sent moment (recorded in chat_completion_helpers
+                # just before create()): lets TTFT = first chunk − request sent
+                # exclude agent-side request preparation time.
+                request_sent_at=getattr(self, "_current_request_sent_at", None),
+                # First-chunk arrival moment (includes the reasoning first pack):
+                # reasoning models emit their first text delta well after the
+                # first chunk, so TTFT should use the earlier first chunk.
+                first_chunk_at=getattr(self, "_current_first_chunk_at", None),
             )
         except Exception:
             logger.debug("on_stream_delta plugin hook enqueue failed", exc_info=True)
