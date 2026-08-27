@@ -1438,7 +1438,9 @@ class AIAgent:
         passed as a per-call ``timeout=`` kwarg, overriding the client-level
         timeout the AIAgent.__init__ path configured.
         """
-        cfg = get_provider_request_timeout(self.provider, self.model)
+        cfg = get_provider_request_timeout(
+            self.provider, self.model, base_url=getattr(self, "base_url", None)
+        )
         if cfg is not None:
             return cfg
         return env_float("HERMES_API_TIMEOUT", 1800.0)
@@ -1461,7 +1463,9 @@ class AIAgent:
         explicitly configured a stale timeout, such as auto-disabling the
         detector for local endpoints.
         """
-        cfg = get_provider_stale_timeout(self.provider, self.model)
+        cfg = get_provider_stale_timeout(
+            self.provider, self.model, base_url=getattr(self, "base_url", None)
+        )
         if cfg is not None:
             return cfg, False
 
@@ -1531,7 +1535,9 @@ class AIAgent:
         and the 90s default are implicit — they yield to the wall-clock run
         budget cap; explicit user configuration never does.
         """
-        if get_provider_stale_timeout(self.provider, self.model) is not None:
+        if get_provider_stale_timeout(
+            self.provider, self.model, base_url=getattr(self, "base_url", None)
+        ) is not None:
             return True
         return os.getenv("HERMES_API_CALL_STALE_TIMEOUT") is not None
 
@@ -5575,7 +5581,9 @@ class AIAgent:
             "direct",
             self._anthropic_api_key,
             getattr(self, "_anthropic_base_url", None),
-            get_provider_request_timeout(self.provider, self.model),
+            get_provider_request_timeout(
+                self.provider, self.model, base_url=getattr(self, "base_url", None)
+            ),
             bool(getattr(self, "_oauth_1m_beta_disabled", False)),
         )
 
@@ -5640,7 +5648,9 @@ class AIAgent:
             client = build_anthropic_client(
                 self._anthropic_api_key,
                 getattr(self, "_anthropic_base_url", None),
-                timeout=get_provider_request_timeout(self.provider, self.model),
+                timeout=get_provider_request_timeout(
+                    self.provider, self.model, base_url=getattr(self, "base_url", None)
+                ),
                 drop_context_1m_beta=key[4],
             )
         logger.debug(
@@ -6309,7 +6319,9 @@ class AIAgent:
             self._anthropic_client = build_anthropic_client(
                 new_token,
                 getattr(self, "_anthropic_base_url", None),
-                timeout=get_provider_request_timeout(self.provider, self.model),
+                timeout=get_provider_request_timeout(
+                    self.provider, self.model, base_url=getattr(self, "base_url", None)
+                ),
             )
         except Exception as exc:
             logger.warning("Failed to rebuild Anthropic client after credential refresh: %s", exc)
@@ -6451,7 +6463,9 @@ class AIAgent:
             self._anthropic_base_url = runtime_base.rstrip("/") if isinstance(runtime_base, str) else runtime_base
             self._anthropic_client = build_anthropic_client(
                 runtime_key, self._anthropic_base_url,
-                timeout=get_provider_request_timeout(self.provider, self.model),
+                timeout=get_provider_request_timeout(
+                    self.provider, self.model, base_url=runtime_base  # the NEW route, not the pre-rotation one
+                ),
             )
             self._is_anthropic_oauth = _is_oauth_token(runtime_key) if self.provider == "anthropic" else False
             self.api_key = runtime_key
@@ -6562,7 +6576,9 @@ class AIAgent:
             self._anthropic_client = build_anthropic_client(
                 self._anthropic_api_key,
                 getattr(self, "_anthropic_base_url", None),
-                timeout=get_provider_request_timeout(self.provider, self.model),
+                timeout=get_provider_request_timeout(
+                    self.provider, self.model, base_url=getattr(self, "base_url", None)
+                ),
                 drop_context_1m_beta=_drop_1m,
             )
 
