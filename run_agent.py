@@ -1970,15 +1970,55 @@ class AIAgent:
             tool_call_id=tool_call_id,
         )
 
+    def _message_for_persistence(self, message: Dict[str, Any], index: int) -> Dict[str, Any]:
+        """Copy a message and apply the active turn's persistence-only user override.
+
+        The live message remains API-facing and untouched. A list override is
+        the complete clean multimodal payload. A text override replaces only
+        text parts so image/audio parts remain in the persisted copy.
+        """
+        persisted = dict(message)
+        pending_cli_message = getattr(self, "_pending_cli_user_message", None)
+        is_current_turn_user = (
+            index == getattr(self, "_persist_user_message_idx", None)
+            or message is pending_cli_message
+        )
+        if not is_current_turn_user or message.get("role") != "user":
+            return persisted
+
+        override = getattr(self, "_persist_user_message_override", None)
+        if isinstance(override, list):
+            persisted["content"] = override
+        elif override is not None:
+            content = message.get("content")
+            if isinstance(content, list):
+                clean_parts = []
+                replaced_text = False
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        if not replaced_text:
+                            clean_parts.append({**part, "text": override})
+                            replaced_text = True
+                        continue
+                    clean_parts.append(part)
+                if not replaced_text:
+                    clean_parts.insert(0, {"type": "text", "text": override})
+                persisted["content"] = clean_parts
+            else:
+                persisted["content"] = override
+
+        timestamp = getattr(self, "_persist_user_message_timestamp", None)
+        if timestamp is not None:
+            persisted["timestamp"] = timestamp
+
+        return persisted
+
     def _apply_persist_user_message_override(self, messages: List[Dict]) -> None:
         """Rewrite the current-turn user message before persistence/return.
 
-        Some call paths need an API-only user-message variant without letting
-        that synthetic text leak into persisted transcripts or resumed session
-        history. When an override is configured for the active turn, mutate the
-        in-memory messages list in place so both persistence and returned
-        history stay clean.  A paired timestamp override preserves the platform
-        event time as message metadata, rather than embedding it in content.
+        Text-only callers may safely replace the live message after the API
+        request. Multimodal callers must retain their media-bearing live list;
+        their persistence-only copy is handled by ``_message_for_persistence``.
         """
         idx = getattr(self, "_persist_user_message_idx", None)
         override = getattr(self, "_persist_user_message_override", None)
@@ -1986,8 +2026,8 @@ class AIAgent:
         if idx is None or (override is None and timestamp is None):
             return
         if 0 <= idx < len(messages):
-            msg = messages[idx]
-            if isinstance(msg, dict) and msg.get("role") == "user":
+            message = messages[idx]
+            if isinstance(message, dict) and message.get("role") == "user":
                 # Text-only call paths may pass a synthetic API-facing prompt
                 # and a cleaner transcript string separately. Before the API
                 # call, a plain-text override must not replace native image/audio
@@ -2006,15 +2046,15 @@ class AIAgent:
                 # ``_flush_messages_to_session_db_unlocked``).
                 if (
                     override is not None
-                    and not msg.get(COMPRESSED_SUMMARY_METADATA_KEY)
+                    and not message.get(COMPRESSED_SUMMARY_METADATA_KEY)
                     and (
-                        not isinstance(msg.get("content"), list)
+                        not isinstance(message.get("content"), list)
                         or isinstance(override, list)
                     )
                 ):
-                    msg["content"] = override
+                    message["content"] = override
                 if timestamp is not None:
-                    msg["timestamp"] = timestamp
+                    message["timestamp"] = timestamp
 
     def _persist_session(self, messages: List[Dict], conversation_history: List[Dict] = None):
         """Save session state to both JSON log and SQLite on any exit path.
@@ -2368,6 +2408,7 @@ class AIAgent:
                     "codex_reasoning_items": msg.get("codex_reasoning_items"),
                     "codex_message_items": msg.get("codex_message_items"),
                     "_compressed_summary": bool(msg.get(COMPRESSED_SUMMARY_METADATA_KEY)),
+                    "deferred_notification_ids": msg.get("_deferred_notification_ids"),
                     "timestamp": _row_timestamp,
                     "api_content": _row_api_content,
                     # Standalone reference handoffs are always hidden, even
@@ -3213,11 +3254,12 @@ class AIAgent:
 
         try:
             cleaned = []
-            for msg in messages:
+            for msg_idx, msg in enumerate(messages):
                 # Mirror the SQLite flush: ephemeral recovery scaffolding is
                 # internal retry state, never durable transcript content.
                 if _is_ephemeral_scaffolding(msg):
                     continue
+                msg = self._message_for_persistence(msg, msg_idx)
                 if msg.get("role") == "assistant" and msg.get("content"):
                     msg = dict(msg)
                     msg["content"] = self._clean_session_content(msg["content"])
@@ -8600,6 +8642,7 @@ class AIAgent:
         persist_user_display_kind: Optional[str] = None,
         persist_user_display_metadata: Optional[Dict[str, Any]] = None,
         moa_config: Optional[dict[str, Any]] = None,
+        deferred_notification_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         # A review deliberately shares this agent's session_id for prompt-cache
