@@ -592,7 +592,7 @@ class TestA2AOrchestrate:
     def test_all_mode_returns_every_reply(self, monkeypatch):
         monkeypatch.setattr(tools, "_load_config", lambda: _TWO_PEERS)
         monkeypatch.setattr(tools, "_call_peer_sync",
-                            lambda name, entry, msg, ctx="": (name, f"reply from {name}"))
+                            lambda name, entry, msg, ctx="": (name, f"reply from {name}", ctx))
         out = tools.a2a_orchestrate({"capability": "research", "message": "go"})
         assert "reply from researcher" in out
         assert "reply from generalist" in out
@@ -604,7 +604,7 @@ class TestA2AOrchestrate:
             "generalist": "a much longer and more detailed reply",
         }
         monkeypatch.setattr(tools, "_call_peer_sync",
-                            lambda name, entry, msg, ctx="": (name, replies[name]))
+                            lambda name, entry, msg, ctx="": (name, replies[name], ctx))
         out = tools.a2a_orchestrate({"capability": "research", "message": "go", "mode": "best"})
         assert out.startswith("[best: generalist]")
 
@@ -616,7 +616,7 @@ class TestA2AOrchestrate:
             "generalist": "Error: " + "x" * 500,
         }
         monkeypatch.setattr(tools, "_call_peer_sync",
-                            lambda name, entry, msg, ctx="": (name, replies[name]))
+                            lambda name, entry, msg, ctx="": (name, replies[name], ctx))
         out = tools.a2a_orchestrate({"capability": "research", "message": "go", "mode": "best"})
         assert out.startswith("[best: researcher]")
         assert "ok" in out
@@ -626,7 +626,7 @@ class TestA2AOrchestrate:
         with a misleading [best: ...] header."""
         monkeypatch.setattr(tools, "_load_config", lambda: _TWO_PEERS)
         monkeypatch.setattr(tools, "_call_peer_sync",
-                            lambda name, entry, msg, ctx="": (name, "Error: connection refused"))
+                            lambda name, entry, msg, ctx="": (name, "Error: connection refused", ""))
         out = tools.a2a_orchestrate({"capability": "research", "message": "go", "mode": "best"})
         assert out.startswith("All peers failed:")
         assert "[best:" not in out
@@ -634,14 +634,14 @@ class TestA2AOrchestrate:
     def test_first_mode_all_errors_reports_failure(self, monkeypatch):
         monkeypatch.setattr(tools, "_load_config", lambda: _TWO_PEERS)
         monkeypatch.setattr(tools, "_call_peer_sync",
-                            lambda name, entry, msg, ctx="": (name, "Error: nope"))
+                            lambda name, entry, msg, ctx="": (name, "Error: nope", ""))
         out = tools.a2a_orchestrate({"capability": "code", "message": "go", "mode": "first"})
         assert out.startswith("All peers failed:")
 
     def test_first_mode_returns_a_success(self, monkeypatch):
         monkeypatch.setattr(tools, "_load_config", lambda: _TWO_PEERS)
         monkeypatch.setattr(tools, "_call_peer_sync",
-                            lambda name, entry, msg, ctx="": (name, f"win {name}"))
+                            lambda name, entry, msg, ctx="": (name, f"win {name}", ctx))
         out = tools.a2a_orchestrate({"capability": "code", "message": "go", "mode": "first"})
         assert out.startswith("[first: ")
         assert "win" in out
