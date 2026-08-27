@@ -51,7 +51,11 @@ from agent.skill_commands import (
     SKILL_SCAFFOLD_SQL_LIKE,
     describe_skill_invocation,
 )
-from hermes_constants import get_hermes_home
+from hermes_constants import (
+    get_hermes_home,
+    named_profile_home_is_unavailable,
+    profile_deletion_marker_path,
+)
 from hermes_cli.sqlite_runtime import (
     is_sqlite_wal_reset_vulnerable as _is_sqlite_wal_reset_vulnerable,
 )
@@ -2002,10 +2006,20 @@ def _cross_process_repair_lock(db_path: Path):
     with no traceback (the failure shape of #36644).
     """
     lock_path = db_path.with_name(db_path.name + ".repair.lock")
+    named_marker = profile_deletion_marker_path(db_path.parent)
+    if named_marker is not None and named_profile_home_is_unavailable(db_path.parent):
+        raise FileNotFoundError(
+            f"Named profile home is missing or being deleted: {db_path.parent}"
+        )
     try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if named_marker is None:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = lock_path.open("a+b")
     except OSError as exc:
+        if named_marker is not None:
+            raise FileNotFoundError(
+                f"Named profile home is missing or being deleted: {db_path.parent}"
+            ) from exc
         # Read-only dir, exhausted fds, exotic filesystem: fall back to the
         # in-process behaviour that shipped before this lock existed rather
         # than refusing to repair a DB we could otherwise heal.
@@ -2042,6 +2056,10 @@ def _cross_process_repair_lock(db_path: Path):
                 "than %.0fs — skipping schema surgery in this process to "
                 "avoid racing the repairer.",
                 lock_path, _REPAIR_LOCK_TIMEOUT_SECONDS,
+            )
+        if named_marker is not None and named_profile_home_is_unavailable(db_path.parent):
+            raise FileNotFoundError(
+                f"Named profile home is missing or being deleted: {db_path.parent}"
             )
         yield acquired
     finally:
@@ -3872,7 +3890,16 @@ def quarantine_zeroed_state_db(path: Path) -> Optional[Path]:
     import platform
 
     lock_path = path.with_name(path.name + ".quarantine.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    named_marker = profile_deletion_marker_path(path.parent)
+    if named_marker is not None:
+        if named_profile_home_is_unavailable(path.parent):
+            raise FileNotFoundError(
+                f"Named profile home is missing or being deleted: {path.parent}"
+            )
+        # Never recreate a lifecycle-owned named parent. If DELETE wins after
+        # this check, opening the lock fails closed.
+    else:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
     handle = lock_path.open("a+b")
     acquired = False
     try:
@@ -3913,6 +3940,10 @@ def quarantine_zeroed_state_db(path: Path) -> Optional[Path]:
                 path,
             )
             return None
+        if named_marker is not None and named_profile_home_is_unavailable(path.parent):
+            raise FileNotFoundError(
+                f"Named profile home is missing or being deleted: {path.parent}"
+            )
         # Re-check under the lock: another process may have already quarantined
         # the file, leaving a fresh DB (or no file at all) in its place.
         if not path.exists():
@@ -4408,13 +4439,19 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         except Exception:
             logger.debug("Could not close a SessionDB connection", exc_info=True)
 
-    def __init__(self, db_path: Path = None, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        read_only: bool = False,
+        expected_profile_incarnation: str | None = None,
+    ):
         self.db_path = db_path or _default_db_path()
         # Fail hard (before any connection/pragma/mkdir) if a pytest-context
         # process resolved the developer's production state.db — see the
         # live-DB test-isolation guard block near _default_db_path().
         _ensure_test_isolation(self.db_path)
         self.read_only = read_only
+        self.expected_profile_incarnation = expected_profile_incarnation
 
         self._lock = threading.Lock()
         # Read-path split (WAL only): recall/browse queries borrow a
@@ -4500,7 +4537,47 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self._token_writer_busy = False
         self._token_atexit_hook: Optional[Callable[[], None]] = None
         initialization_complete = False
+
+        # Named profiles are explicit lifecycle objects. Path reuse after
+        # DELETE must not let a delayed opener attach to the replacement.
+        named_profile_marker = profile_deletion_marker_path(self.db_path.parent)
+        profile_lifecycle_stack = contextlib.ExitStack()
+
+        def _assert_named_profile_available() -> None:
+            if named_profile_marker is None:
+                return
+            if named_profile_home_is_unavailable(self.db_path.parent):
+                raise FileNotFoundError(
+                    f"Named profile home is missing or being deleted: {self.db_path.parent}"
+                )
+            if expected_profile_incarnation is not None:
+                from hermes_cli.profile_incarnation import profile_incarnation_matches
+
+                if not profile_incarnation_matches(
+                    self.db_path.parent,
+                    expected_profile_incarnation,
+                ):
+                    raise FileNotFoundError(
+                        "Named profile incarnation is stale: "
+                        f"{self.db_path.parent}"
+                    )
+
         try:
+            if named_profile_marker is not None:
+                from hermes_cli.profile_incarnation import profile_incarnation_lease
+
+                # Keep profile create/delete/rename out until every path-based
+                # preflight, connect, PRAGMA, and schema-init operation has
+                # bound this handle to the checked generation. After that the
+                # tracked SQLite connection itself prevents removal/recreate
+                # until close(), without holding a lifecycle lock for the
+                # SessionDB object's full lifetime.
+                profile_lifecycle_stack.enter_context(
+                    profile_incarnation_lease(
+                        self.db_path.parent,
+                        expected_profile_incarnation,
+                    )
+                )
             if read_only:
                 # Read-only attach for cross-profile aggregation: SELECT-only,
                 # so we skip schema init entirely (no DDL, no FTS probe, no
@@ -4510,6 +4587,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # must already exist + be initialised (callers guard on
                 # db_path.exists()); a SELECT against an empty file raises and
                 # the caller degrades per-profile.
+                _assert_named_profile_available()
                 self._conn = _connect_tracked_db(
                     f"file:{self.db_path}?mode=ro",
                     tracking_path=self.db_path,
@@ -4518,6 +4596,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     timeout=1.0,
                     isolation_level=None,
                 )
+                _assert_named_profile_available()
                 self._conn.row_factory = sqlite3.Row
                 # FTS capability flags normally come from writable schema
                 # initialisation. Probe existing virtual tables with SELECTs
@@ -4553,7 +4632,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 initialization_complete = True
                 return
 
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            if named_profile_marker is not None:
+                _assert_named_profile_available()
+                # Named profile homes are created explicitly by `profile create`.
+                # Never mkdir here: if DELETE removes the directory immediately
+                # after the check, SQLite will fail to open instead of reviving it.
+            else:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
             # Read-only file/sidecar preflight (port of kilocode#12508):
             # repair-or-refuse BEFORE the first connection so users get an
@@ -4592,6 +4677,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     raise sqlite3.DatabaseError(msg)
 
             def _connect_and_init():
+                _assert_named_profile_available()
                 self._conn = _connect_tracked_db(
                     str(self.db_path),
                     check_same_thread=False,
@@ -4604,6 +4690,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     # transactions ourselves.
                     isolation_level=None,
                 )
+                # If DELETE/recreate won between preflight and open, refuse
+                # before any PRAGMA/schema write reaches the replacement.
+                _assert_named_profile_available()
                 self._conn.row_factory = sqlite3.Row
                 self._wal_active = (
                     apply_wal_with_fallback(self._conn, db_label="state.db") == "wal"
@@ -4704,6 +4793,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             if not initialization_complete:
                 conn, self._conn = self._conn, None
                 self._close_connection_quietly(conn)
+            profile_lifecycle_stack.close()
 
     # ── Read-path split ──
 

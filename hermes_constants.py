@@ -26,6 +26,12 @@ _HERMES_HOME_OVERRIDE: ContextVar[str | object] = ContextVar(
 INDICATOR_STYLES: tuple[str, ...] = ("ascii", "emoji", "kaomoji", "unicode")
 DEFAULT_INDICATOR_STYLE: str = "kaomoji"
 
+# Browser-hosted attachments are staged on the Hermes host and then read back
+# as a base64 data URL for the normal remote attachment RPC. Keep the upload
+# and read-back boundaries identical so a successful picker/drop can always be
+# attached afterward.
+WEBAPP_ATTACHMENT_MAX_BYTES: int = 16 * 1024 * 1024
+
 
 def set_hermes_home_override(path: str | Path | None) -> Token:
     """Set a context-local Hermes home override and return its reset token.
@@ -225,6 +231,34 @@ def get_default_hermes_root() -> Path:
                 result = env_path
     _default_hermes_root_memo = (str(native_home), env_home, result)
     return result
+
+
+_PROFILE_DELETION_MARKER_DIR = ".profile-deletions"
+
+
+def profile_deletion_marker_path(profile_home: Path | str) -> Path | None:
+    """Return the durable deletion marker for a named profile home.
+
+    Markers live beside profile directories rather than inside them, so a
+    completed ``rmtree`` cannot erase the guard that stops stale processes from
+    recreating ``profiles/<name>``. Non-profile homes return ``None``.
+    """
+    home = Path(profile_home)
+    profiles_root = get_default_hermes_root() / "profiles"
+    try:
+        is_profile_home = home.parent.resolve() == profiles_root.resolve()
+    except OSError:
+        is_profile_home = home.parent == profiles_root
+    if not is_profile_home:
+        return None
+    return home.parent / _PROFILE_DELETION_MARKER_DIR / home.name
+
+
+def named_profile_home_is_unavailable(profile_home: Path | str) -> bool:
+    """True when a named profile is absent or durably marked for deletion."""
+    home = Path(profile_home)
+    marker = profile_deletion_marker_path(home)
+    return marker is not None and (not home.is_dir() or marker.is_file())
 
 
 def get_optional_skills_dir(default: Path | None = None) -> Path:
