@@ -1871,17 +1871,16 @@ def _maybe_mirror_cron_delivery(
     user_id: Optional[str] = None,
     *,
     enabled: bool = False,
+    adapter=None,
 ) -> None:
     """Best-effort mirror of a cron delivery into the origin chat's session.
 
     No-op unless ``enabled`` (resolved once by the caller, and already scoped to
-    the origin target — see ``_target_matches_origin``). Reuses the shipped
-    ``mirror_to_session`` so cron rides exactly the same path that interactive
-    ``send_message`` mirroring already uses, including passing ``user_id`` so a
-    per-user-isolated group chat resolves to the exact member who scheduled the
-    job (parity with ``send_message``). All failures are swallowed — a delivery
-    that succeeded must never be reported as failed because the transcript
-    mirror hit a problem.
+    the origin target — see ``_target_matches_origin``). Live gateway delivery
+    uses the adapter's SessionStore so multiplex lookups can be constrained to
+    the active profile namespace; standalone delivery reuses ``mirror_to_session``.
+    All failures are swallowed — a delivery that succeeded must never be
+    reported as failed because the transcript mirror hit a problem.
 
     Because the caller only enables this for the target that equals the job's
     origin conversation, the session is expected to exist (the job was born in
@@ -1895,6 +1894,59 @@ def _maybe_mirror_cron_delivery(
     if not text:
         return
     try:
+        session_store = getattr(adapter, "_session_store", None)
+        if (
+            session_store is not None
+            and getattr(session_store.config, "multiplex_profiles", False)
+            and getattr(session_store, "_db", None) is None
+        ):
+            logger.debug(
+                "Job '%s': delivery mirror skipped for %s:%s "
+                "(multiplex session DB unavailable)",
+                job.get("id", "?"), platform_name, chat_id,
+            )
+            return
+        if (
+            session_store is not None
+            and getattr(session_store, "_db", None) is not None
+        ):
+            session_key_prefix = None
+            if getattr(session_store.config, "multiplex_profiles", False):
+                from hermes_cli.profiles import get_active_profile_name
+
+                profile_name = get_active_profile_name() or "default"
+                namespace = "main" if profile_name == "default" else profile_name
+                session_key_prefix = f"agent:{namespace}:"
+            session_id = session_store._db.find_session_by_origin(
+                platform=platform_name,
+                chat_id=str(chat_id),
+                thread_id=thread_id,
+                user_id=user_id,
+                session_key_prefix=session_key_prefix,
+            )
+            if not session_id:
+                logger.debug(
+                    "Job '%s': delivery mirror skipped for %s:%s "
+                    "(no matching profile-scoped gateway session)",
+                    job.get("id", "?"), platform_name, chat_id,
+                )
+                return
+            session_store.append_to_transcript(
+                session_id,
+                {
+                    "role": "user",
+                    "content": (
+                        f"[Cron delivery: {job.get('name') or job.get('id', 'cron')}]\n"
+                        f"{text}"
+                    ),
+                },
+            )
+            logger.info(
+                "Job '%s': mirrored delivery into %s:%s session transcript",
+                job.get("id", "?"), platform_name, chat_id,
+            )
+            return
+
         from gateway.mirror import mirror_to_session
 
         # Mirror as a USER turn with a labelled prefix, NOT an assistant turn.
@@ -1987,7 +2039,7 @@ def _seed_cron_thread_session(
     record of it ("what is Task #2?"). We create the thread-keyed session (the
     same key the user's reply will resolve to — ``build_session_key`` keys
     threads as participant-shared, so no ``user_id`` is needed) and append the
-    brief as an assistant turn via the shipped ``mirror_to_session``.
+    brief directly to that exact session through the adapter's live store.
 
     ``scope_id`` is the workspace/server scope (Slack team id).
     ``build_session_key`` embeds it in every Slack key, so a scoped reply's
@@ -2017,7 +2069,6 @@ def _seed_cron_thread_session(
         from gateway.config import Platform
         from gateway.session import SessionSource
 
-        seeded_session_id: Optional[str] = None
         session_store = getattr(adapter, "_session_store", None)
         if session_store is not None:
             try:
@@ -2047,13 +2098,24 @@ def _seed_cron_thread_session(
                     thread_id=str(thread_id),
                     scope_id=str(scope_id) if scope_id else None,
                 )
-                # Ensure the thread-keyed session row exists so the mirror has
-                # a target and the user's later reply joins the same session.
-                # Capture the exact id — the mirror writes into THIS row, not
-                # an origin-heuristic rediscovery (which bails on populated
-                # chats; same class as the flat-seed live failure 2026-08-19).
-                _entry = session_store.get_or_create_session(dest_source)
-                seeded_session_id = getattr(_entry, "session_id", None)
+                # Seed the exact thread-keyed session through the live store;
+                # do not re-discover it through process-global origin lookup.
+                entry = session_store.get_or_create_session(dest_source)
+                session_store.append_to_transcript(
+                    entry.session_id,
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Cron delivery: {job.get('name') or job.get('id', 'cron')}]\n"
+                            f"{text}"
+                        ),
+                    },
+                )
+                logger.info(
+                    "Job '%s': opened continuable thread %s on %s:%s and seeded the brief",
+                    job.get("id", "?"), thread_id, platform_name, chat_id,
+                )
+                return
 
         from gateway.mirror import mirror_to_session
 
@@ -2070,7 +2132,6 @@ def _seed_cron_thread_session(
             thread_id=str(thread_id),
             user_id="system:cron",
             role="user",
-            session_id=seeded_session_id,
         )
         if ok:
             logger.info(
@@ -2146,7 +2207,6 @@ def _seed_cron_channel_session(
 
         chat_type = "dm" if is_dm else "group"
         session_store = getattr(adapter, "_session_store", None)
-        seeded_session_id: Optional[str] = None
         if session_store is not None:
             try:
                 platform_enum = Platform(platform_name.lower())
@@ -2165,14 +2225,24 @@ def _seed_cron_channel_session(
                     # when the seed carries it too (see thread-seed docstring).
                     scope_id=str(scope_id) if scope_id else None,
                 )
-                # Create the flat session row so the mirror has a target and the
-                # user's later plain reply joins the SAME session. Capture the
-                # exact session id: the mirror must write into THIS row, not
-                # re-discover it via origin heuristics (which bail out on
-                # populated chats where the flat session coexists with
-                # per-message thread sessions — live failure, Alice 2026-08-19).
-                _entry = session_store.get_or_create_session(dest_source)
-                seeded_session_id = getattr(_entry, "session_id", None)
+                # Seed the exact flat session through the live store; do not
+                # re-discover it through process-global origin lookup.
+                entry = session_store.get_or_create_session(dest_source)
+                session_store.append_to_transcript(
+                    entry.session_id,
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[Cron delivery: {job.get('name') or job.get('id', 'cron')}]\n"
+                            f"{text}"
+                        ),
+                    },
+                )
+                logger.info(
+                    "Job '%s': seeded flat in_channel session on %s:%s (chat_type=%s)",
+                    job.get("id", "?"), platform_name, chat_id, chat_type,
+                )
+                return True
 
         from gateway.mirror import mirror_to_session
 
@@ -2183,7 +2253,6 @@ def _seed_cron_channel_session(
             source_label="cron",
             thread_id=None,
             user_id=str(user_id) if user_id else None,
-            session_id=seeded_session_id,
             role="user",
         )
         if ok:
@@ -3274,8 +3343,24 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
             # which uses the logical platform's configured credential.
             pconfig = config.platforms.get(platform)
             runtime_adapter = None
+        is_relay_transport = transport is not None and transport.is_relay
 
-        if transport is not None and transport.is_relay:
+        # An explicitly supplied native adapter is the authenticated transport
+        # for a running gateway, even when this isolated profile has no local
+        # platform config.  Keep the exception tied to the live gateway loop so
+        # standalone and stopped-gateway delivery remain fail-closed.
+        live_adapter_ready = (
+            runtime_adapter is not None
+            and loop is not None
+            and getattr(loop, "is_running", lambda: False)()
+        )
+        live_native_adapter_ready = (
+            live_adapter_ready
+            and transport is not None
+            and not is_relay_transport
+        )
+
+        if is_relay_transport:
             # A relay transport carries the RELAY adapter's config, and
             # resolve_delivery_transport already applied relay's enablement
             # rule (config block absent OR enabled). The logical platform is
@@ -3286,27 +3371,25 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
             if pconfig is None:
                 from gateway.config import PlatformConfig
                 pconfig = PlatformConfig(enabled=True)
-        elif not pconfig or not pconfig.enabled:
+        elif (not pconfig or not pconfig.enabled) and not (
+            pconfig is None and live_native_adapter_ready
+        ):
             msg = f"platform '{platform_name}' not configured/enabled"
             logger.warning("Job '%s': %s", job["id"], msg)
             delivery_errors.append(msg)
             continue
+        standalone_fallback_available = pconfig is not None
 
         # Prefer the resolved live transport when the gateway is running. This
         # supports E2EE native adapters and relay-fronted logical platforms.
         # The live-send path (which SEEDS the flat in_channel continuation
         # session via _seed_cron_channel_session) needs not just a live adapter
-        # but a running event loop to schedule the async send onto. Compute that
-        # gate ONCE so the in_channel thread_id clear below stays in lockstep
+        # but a running event loop to schedule the async send onto. That gate is
+        # computed once above so the in_channel thread_id clear stays in lockstep
         # with the live-send/seed block further down (they used to drift): an
         # adapter can be present while the loop is absent/not-running, in which
         # case the live-send block is skipped and delivery falls through to the
         # standalone path — which cannot seed the flat session (r3609147550).
-        live_adapter_ready = (
-            runtime_adapter is not None
-            and loop is not None
-            and getattr(loop, "is_running", lambda: False)()
-        )
         delivered = False
         target_errors = []
 
@@ -3571,12 +3654,15 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                     f"live adapter send to {platform_name}:{chat_id} "
                                     "timed out before the coroutine was dispatched"
                                 )
-                                logger.warning(
-                                    "Job '%s': %s, falling back to standalone",
-                                    job["id"], msg,
-                                )
+                                if standalone_fallback_available:
+                                    logger.warning(
+                                        "Job '%s': %s, falling back to standalone",
+                                        job["id"], msg,
+                                    )
+                                else:
+                                    logger.warning("Job '%s': %s", job["id"], msg)
                                 target_errors.append(msg)
-                                adapter_ok = False  # fall through to standalone path
+                                adapter_ok = False
                                 timeout_handled = True
                             else:
                                 timed_out = True
@@ -3633,7 +3719,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                     f"live adapter send to {platform_name}:{chat_id} "
                                     f"returned unconfirmed result ({shape}, error={err})"
                                 )
-                                if transport is not None and transport.is_relay:
+                                if is_relay_transport or not standalone_fallback_available:
                                     logger.warning("Job '%s': %s", job["id"], msg)
                                 else:
                                     logger.warning(
@@ -3666,7 +3752,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 # lost.
                 if adapter_ok and not timed_out and media_files:
                     routed_media_metadata = dict(media_metadata or {})
-                    if transport is not None and transport.is_relay:
+                    if is_relay_transport:
                         routed_media_metadata["_relay_logical_platform"] = platform.value
                         logical_home = config.get_home_channel(platform)
                         if logical_home is not None and logical_home.chat_id == chat_id:
@@ -3776,12 +3862,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                         job, platform_name, chat_id, mirror_text,
                         thread_id=thread_id, user_id=origin_user_id,
                         enabled=mirror_this_target and not thread_seeded and not inchannel_seeded,
+                        adapter=runtime_adapter,
                     )
             except Exception as e:
                 err_msg = f"live adapter delivery to {platform_name}:{chat_id} failed: {e}"
                 if not any(err_msg in err for err in target_errors):
                     target_errors.append(err_msg)
-                if transport is not None and transport.is_relay:
+                if is_relay_transport or not standalone_fallback_available:
                     logger.warning("Job '%s': %s", job["id"], err_msg)
                 else:
                     logger.warning(
@@ -3790,7 +3877,18 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     )
 
         if not delivered:
-            if transport is not None and transport.is_relay:
+            if live_native_adapter_ready and not standalone_fallback_available:
+                # This profile has no standalone credential/config of its own.
+                # The resolved gateway adapter was the only permitted transport;
+                # never fall through to a sender that could consult process-wide
+                # (Default-profile) credentials after the live send fails.
+                if not target_errors:
+                    target_errors.append(
+                        f"live adapter delivery to {platform_name}:{chat_id} failed"
+                    )
+                delivery_errors.extend(target_errors)
+                continue
+            if is_relay_transport:
                 # Relay owns the logical destination and its connector owns the
                 # platform credential. A native retry could duplicate delivery
                 # and cannot be authenticated correctly, so fail closed.
@@ -3896,6 +3994,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 job, platform_name, chat_id, mirror_text,
                 thread_id=thread_id, user_id=origin_user_id,
                 enabled=mirror_this_target and not thread_seeded,
+                adapter=runtime_adapter,
             )
 
     if policy_drop_errors:
@@ -7010,39 +7109,51 @@ def run_one_job(
     run cooperatively — agent interruption AND script process-tree kill —
     through the single fenced completion path.
     """
-    claim = job.get("fire_claim")
-    fire_owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
-    execution_token = object()
     profile_home = _get_hermes_home().resolve()
-    with _running_lock:
-        _running_fire_owners.setdefault(job["id"], {})[execution_token] = (
-            fire_owner or None,
-            profile_home,
-        )
+    from agent.secret_scope import (
+        build_profile_secret_scope,
+        reset_secret_scope,
+        set_secret_scope,
+    )
+    from hermes_cli.env_loader import hydrate_profile_secret_sources
+
+    hydrate_profile_secret_sources(profile_home)
+    scope_token = set_secret_scope(build_profile_secret_scope(profile_home))
     try:
-        return _run_with_fire_claim_heartbeat(
-            job,
-            lambda lost_ownership: _run_one_job_body(
-                job,
-                adapters=adapters,
-                loop=loop,
-                verbose=verbose,
-                extra_prompt=extra_prompt,
-                fire_claim_lost=(
-                    _CombinedCancelEvent(lost_ownership, cancel_event)
-                    if cancel_event is not None
-                    else lost_ownership
-                ),
-                execution_token=execution_token,
-            ),
-        )
-    finally:
+        claim = job.get("fire_claim")
+        fire_owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
+        execution_token = object()
         with _running_lock:
-            executions = _running_fire_owners.get(job["id"])
-            if executions is not None:
-                executions.pop(execution_token, None)
-                if not executions:
-                    _running_fire_owners.pop(job["id"], None)
+            _running_fire_owners.setdefault(job["id"], {})[execution_token] = (
+                fire_owner or None,
+                profile_home,
+            )
+        try:
+            return _run_with_fire_claim_heartbeat(
+                job,
+                lambda lost_ownership: _run_one_job_body(
+                    job,
+                    adapters=adapters,
+                    loop=loop,
+                    verbose=verbose,
+                    extra_prompt=extra_prompt,
+                    fire_claim_lost=(
+                        _CombinedCancelEvent(lost_ownership, cancel_event)
+                        if cancel_event is not None
+                        else lost_ownership
+                    ),
+                    execution_token=execution_token,
+                ),
+            )
+        finally:
+            with _running_lock:
+                executions = _running_fire_owners.get(job["id"])
+                if executions is not None:
+                    executions.pop(execution_token, None)
+                    if not executions:
+                        _running_fire_owners.pop(job["id"], None)
+    finally:
+        reset_secret_scope(scope_token)
 
 
 def _run_one_job_body(
@@ -7119,22 +7230,10 @@ def _run_one_job_body(
         # becomes running only immediately before the actual run.
         mark_execution_running(execution_id)
 
-        # Run the job under the profile's secret scope. get_secret() fails
-        # closed outside a scope once profile isolation is in play (multiple
-        # gateway profiles / room→profile multiplexing), and cron fires from
-        # the ticker thread where no per-turn scope is installed — so
-        # resolve_runtime_provider() raised UnscopedSecretError before model
-        # selection, breaking every cron job. Mirrors the per-turn pattern in
-        # gateway/run.py (_profile_runtime_scope).
-        from agent.secret_scope import (
-            build_profile_secret_scope,
-            reset_secret_scope,
-            set_secret_scope,
-        )
-
-        _scope_token = set_secret_scope(
-            build_profile_secret_scope(_get_hermes_home())
-        )
+        # run_one_job() keeps the profile secret scope installed across this
+        # entire body, including both execution and delivery. Resetting it
+        # after run_job() would let delivery config read process-global
+        # credentials belonging to the Default profile.
         # Defer the cron agent's async-resource teardown until AFTER delivery.
         # run_job normally closes the agent (and reaps stale async clients) in
         # its finally block; doing that before _deliver_result runs means the
@@ -7166,9 +7265,6 @@ def _run_one_job_body(
             for _deferred_agent in _deferred_agents:
                 _teardown_cron_agent(_deferred_agent, job["id"])
             raise
-        finally:
-            reset_secret_scope(_scope_token)
-
         if _fire_claim_ownership_lost():
             for _deferred_agent in _deferred_agents:
                 _teardown_cron_agent(_deferred_agent, job["id"])
