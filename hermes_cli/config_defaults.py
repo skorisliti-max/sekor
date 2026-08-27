@@ -2076,6 +2076,12 @@ DEFAULT_CONFIG = {
         # Flip to true only if you trust delegated work to run dangerous cmds
         # without human review (cron pipelines, batch automation, etc.).
         "subagent_auto_approve": False,
+        # Opt-in: when True, delegated subagents load the parent's SOUL.md
+        # identity on top of the ephemeral "focused subagent" prompt (inherit
+        # operating loop, host routing, conventions). DELEGATE_WITH_SOUL env
+        # var is honored as a fallback. Default False (subagents stay
+        # ephemeral-prompt-only).
+        "load_soul_identity": False,
         # Background processes started by subagents (task_id "sa-...") route
         # their notify_on_complete / watch_pattern notifications to the PARENT
         # conversation (children consume their own waits; anything outliving
