@@ -411,7 +411,7 @@ export function CronView({ onClose, onOpenSession, setStatusbarItemGroup: _setSt
     const list = blueprintsQuery.data ?? []
     const needle = query.trim().toLowerCase()
 
-    return needle ? list.filter(item => `${item.title} ${item.description}`.toLowerCase().includes(needle)) : list
+    return needle ? list.filter(item => `${c.blueprints.catalog?.[item.key]?.title || item.title} ${item.description}`.toLowerCase().includes(needle)) : list
   }, [blueprintsQuery.data, query])
 
   // Detail always reflects a concrete job: the explicitly selected one, else the
@@ -689,7 +689,7 @@ export function CronView({ onClose, onOpenSession, setStatusbarItemGroup: _setSt
                     key={item.key}
                     onSelect={() => setEditor({ blueprintKey: item.key, mode: 'create' })}
                     rowKey={`blueprint-${item.key}`}
-                    title={item.title}
+                    title={c.blueprints.catalog?.[item.key]?.title || item.title}
                   />
                 ))}
               </>
@@ -1222,12 +1222,12 @@ function CronEditorDialog({
                 <SelectItem value={CUSTOM_TEMPLATE}>{c.blueprints.custom}</SelectItem>
                 {blueprintList.map(item => (
                   <SelectItem key={item.key} value={item.key}>
-                    {item.title}
+                    {c.blueprints.catalog?.[item.key]?.title || item.title}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-            {blueprint?.description && <FieldHint>{blueprint.description}</FieldHint>}
+            {blueprint?.description && <FieldHint>{c.blueprints.catalog?.[blueprint.key]?.description || blueprint.description}</FieldHint>}
           </Field>
         )}
 

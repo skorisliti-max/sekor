@@ -2094,6 +2094,24 @@ export const en: Translations = {
       scheduled: 'Blueprint scheduled',
       loading: 'Loading blueprints...',
       failedLoad: 'Failed to load blueprints',
+      catalog: {
+        'morning-brief': { title: 'Morning briefing', description: "A short daily briefing: today's calendar, weather, and anything urgent waiting on you." },
+        'important-mail': { title: 'Important-mail monitor', description: 'Check your inbox periodically and ping you ONLY about mail that actually needs attention.' },
+        'weekly-review': { title: 'Weekly review', description: 'Sunday-evening or Monday-morning review: commitments, stalled work, and next-week plan.' },
+        'workday-start': { title: 'Workday start reminder', description: 'Set focus areas and top 3 priorities for the day ahead.' },
+        'custom-reminder': { title: 'Custom reminder', description: 'A flexible scheduled reminder with your custom text.' },
+        'evening-winddown': { title: 'Evening wind-down', description: 'Reflect on today’s accomplishments and prepare for tomorrow.' },
+        'news-digest': { title: 'Topic news digest', description: 'Digest of news, research, or updates on a topic of interest.' },
+        'bill-renewal-watch': { title: 'Bills & renewals reminder', description: 'Keep track of upcoming bills, subscriptions, and service renewals.' },
+        'price-watch': { title: 'Price & availability watch', description: 'Monitor a product or listing price and alert when it changes.' },
+        'competitor-watch': { title: 'Competitor news watch', description: 'Watch named competitors for material product or company news.' },
+        'habit-checkin': { title: 'Habit check-in', description: 'Track daily progress on habits and personal goals.' },
+        'hydration-move': { title: 'Hydration & movement nudge', description: 'Friendly nudges to stay hydrated and take movement breaks.' },
+        'meal-plan': { title: 'Weekly meal plan', description: 'Generate a weekly meal plan and consolidated grocery list.' },
+        'learn-daily': { title: 'Daily learning drip', description: 'Receive daily bites of knowledge on a topic you are learning.' },
+        'gratitude-journal': { title: 'Gratitude & reflection prompt', description: 'Daily prompt for gratitude and mindful reflection.' },
+        'on-this-day': { title: 'On-this-day discovery', description: 'Discover interesting events or personal memories from this day in history.' }
+      },
       emptyTitle: 'No blueprints available',
       emptyDesc: 'No automation blueprints are available on this backend.'
     }
