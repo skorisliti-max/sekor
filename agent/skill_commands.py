@@ -25,9 +25,13 @@ logger = logging.getLogger(__name__)
 _skill_commands: Dict[str, Dict[str, Any]] = {}
 _skill_commands_platform: Optional[str] = None
 _skill_commands_home: Optional[str] = None
-# Guards the (map, platform-tag, home-tag) triple so publication and the
-# freshness lookup always see a consistent snapshot. Scanning itself stays
-# outside this lock.
+# Project root that produced the current command map. A process can serve
+# Desktop sessions from multiple repositories concurrently, so cwd-sensitive
+# commands must not reuse the last session's project skills (#96402).
+_skill_commands_project: Optional[str] = None
+# Guards the (map, platform-tag, home-tag, project-tag) snapshot so publication
+# and the freshness lookup always see a consistent snapshot. Scanning itself
+# stays outside this lock.
 _publish_lock = threading.Lock()
 # Patterns for sanitizing skill names into clean hyphen-separated slugs.
 _SKILL_INVALID_CHARS = re.compile(r"[^a-z0-9-]")
@@ -229,6 +233,14 @@ def _resolve_skill_commands_home() -> str:
     return str(get_hermes_home())
 
 
+def _resolve_skill_commands_project(start: Optional[Path] = None) -> str:
+    """Return the project root that scopes project-local slash commands."""
+    from agent.skill_utils import find_project_root
+
+    root = find_project_root(start=start)
+    return str(root) if root is not None else ""
+
+
 def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tuple[dict[str, Any], Path | None, str] | None:
     """Load a skill by name/path and return (loaded_payload, skill_dir, display_name)."""
     raw_identifier = (skill_identifier or "").strip()
@@ -421,15 +433,17 @@ def _build_skill_message(
     return message
 
 
-def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
+def scan_skill_commands(project_start: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     """Scan ~/.hermes/skills/ and return a mapping of /command -> skill info.
 
     Returns:
         Dict mapping "/skill-name" to {name, description, skill_md_path, skill_dir}.
     """
     global _skill_commands, _skill_commands_platform, _skill_commands_home
+    global _skill_commands_project
     platform = _resolve_skill_commands_platform()
     home = _resolve_skill_commands_home()
+    project = _resolve_skill_commands_project(project_start)
     # Build into a local map and publish once, at the end. Writing straight
     # into the global made a scan's partial results visible to everything
     # else in the process: a second, overlapping scan deduped against its own
@@ -451,7 +465,7 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
 
         # Scan project dirs first (highest precedence), then local, then external.
         # Project dirs iterate through the quarantine chokepoint.
-        project_dirs = list(get_project_skills_dirs())
+        project_dirs = list(get_project_skills_dirs(start=project_start))
         dirs_to_scan = list(project_dirs)
         if SKILLS_DIR.exists():
             dirs_to_scan.append(SKILLS_DIR)
@@ -544,20 +558,24 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
         _skill_commands = commands
         _skill_commands_platform = platform
         _skill_commands_home = home
+        _skill_commands_project = project
     return commands
 
 
-def get_skill_commands() -> Dict[str, Dict[str, Any]]:
+def get_skill_commands(project_start: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
     """Return the current skill commands mapping (scan first if empty).
 
     Rescans when the active platform scope changes (e.g. a gateway
     process serving Telegram and Discord concurrently) so each platform
     sees its own ``skills.platform_disabled`` view (#14536), and when the
     active profile's Hermes home changes (e.g. Desktop switching profiles
-    mid-session) so each profile sees its own ``skills.external_dirs`` (#88023).
+    mid-session) so each profile sees its own ``skills.external_dirs`` (#88023),
+    and when the active project changes so Desktop sessions do not share
+    project-local commands (#96402).
     """
     current_platform = _resolve_skill_commands_platform()
     current_home = _resolve_skill_commands_home()
+    current_project = _resolve_skill_commands_project(project_start)
     # Read the map and its tags under the same lock that publishes them, so
     # the freshness decision is made against a consistent snapshot.
     with _publish_lock:
@@ -566,12 +584,13 @@ def get_skill_commands() -> Dict[str, Dict[str, Any]]:
             bool(commands)
             and _skill_commands_platform == current_platform
             and _skill_commands_home == current_home
+            and _skill_commands_project == current_project
         )
     if is_fresh:
         return commands
     # Scan outside the lock — it does file I/O and deferred imports, and
     # concurrent scans are already safe (each builds its own map).
-    return scan_skill_commands()
+    return scan_skill_commands(project_start=project_start)
 
 
 def reload_skills() -> Dict[str, Any]:

@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from agent.runtime_cwd import resolve_agent_cwd
 from hermes_constants import get_config_path, get_skills_dir, is_termux
 
 logger = logging.getLogger(__name__)
@@ -675,18 +676,15 @@ def find_project_root(start: Optional[Path] = None) -> Optional[Path]:
     Returns None when cwd is not inside a git checkout. ``.git`` may be a dir
     (normal clone) or a file (worktree/submodule) — both count.
 
-    When *start* is not given, the surface's working directory wins over the
-    process cwd: ``TERMINAL_CWD`` is the same per-surface workdir the terminal
-    tool and cron jobs use (a cron job sets it from its per-job ``workdir``
-    without chdir'ing the scheduler process). This is what lets
-    non-interactive surfaces inherit a prior interactive trust decision by
-    project identity — and a surface with no workdir in a trusted repo simply
-    resolves no project and loads nothing (#48975).
+    When *start* is not given, use the session-scoped working directory when
+    one is bound, then ``TERMINAL_CWD``, then the process cwd. This keeps
+    project discovery attached to the active Desktop/TUI session instead of
+    the backend's launch directory while preserving the non-interactive cron
+    fallback (#48975).
     """
     try:
         if start is None:
-            env_cwd = os.environ.get("TERMINAL_CWD")
-            start = Path(env_cwd) if env_cwd else Path.cwd()
+            start = resolve_agent_cwd()
         cur = Path(start).resolve()
     except OSError:
         return None
@@ -759,7 +757,7 @@ def _candidate_project_skills_dirs(root: Path) -> List[Path]:
     return dirs
 
 
-def get_project_skills_dirs() -> List[Path]:
+def get_project_skills_dirs(start: Optional[Path] = None) -> List[Path]:
     """Trusted project-local skill dirs for the current cwd (may be empty).
 
     Empty when: not in a git checkout, no project skills dirs exist, project
@@ -770,7 +768,7 @@ def get_project_skills_dirs() -> List[Path]:
     skills_cfg = parsed.get("skills") if isinstance(parsed, dict) else None
     if isinstance(skills_cfg, dict) and skills_cfg.get("project_discovery") is False:
         return []
-    root = find_project_root()
+    root = find_project_root(start=start)
     if root is None:
         return []
     if not is_project_root_trusted(root):

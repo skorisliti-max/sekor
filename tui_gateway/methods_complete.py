@@ -341,8 +341,16 @@ def _(rid, params: dict) -> dict:
         from agent.skill_commands import get_skill_commands
         from agent.skill_bundles import get_skill_bundles
 
+        raw_cwd = str(params.get("cwd") or "").strip()
+        project_start = Path(raw_cwd) if raw_cwd else None
+
+        def _skill_commands():
+            if project_start is None:
+                return get_skill_commands()
+            return get_skill_commands(project_start=project_start)
+
         completer = SlashCommandCompleter(
-            skill_commands_provider=lambda: get_skill_commands(),
+            skill_commands_provider=_skill_commands,
             skill_bundles_provider=lambda: get_skill_bundles(),
         )
         doc = Document(text, len(text))
@@ -352,7 +360,7 @@ def _(rid, params: dict) -> dict:
         # uses — no sniffing the ⚡/▣ meta glyphs, which are display text.
         skill_names = {
             key.lstrip("/").lower()
-            for key in (*get_skill_commands(), *get_skill_bundles())
+            for key in (*_skill_commands(), *get_skill_bundles())
         }
         items = [
             {

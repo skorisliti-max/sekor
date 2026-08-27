@@ -41,11 +41,11 @@ const RANKED_CATALOG = {
 const commandsOf = (items: readonly Unstable_TriggerItem[]) =>
   items.map(item => (item.metadata as { command?: string })?.command)
 
-function harness(gateway: HermesGateway) {
+function harness(gateway: HermesGateway, cwd?: string | null) {
   const api: { search?: (query: string) => readonly Unstable_TriggerItem[] } = {}
 
   function Probe() {
-    const { adapter } = useSlashCompletions({ gateway })
+    const { adapter } = useSlashCompletions({ cwd, gateway })
     api.search = adapter.search
 
     return null
@@ -77,6 +77,29 @@ afterEach(() => {
 })
 
 describe('useSlashCompletions', () => {
+  it('scopes gateway discovery and its cache to the active project cwd', async () => {
+    const request = vi.fn().mockResolvedValue(CATALOG)
+    const gateway = { request } as unknown as HermesGateway
+
+    await completions(harness(gateway, 'C:\\repos\\alpha'), '')
+    await completions(harness(gateway, 'C:\\repos\\beta'), '')
+
+    expect(request).toHaveBeenNthCalledWith(1, 'commands.catalog', { cwd: 'C:\\repos\\alpha' })
+    expect(request).toHaveBeenNthCalledWith(2, 'commands.catalog', { cwd: 'C:\\repos\\beta' })
+  })
+
+  it('passes the active project cwd to typed slash completion', async () => {
+    const request = vi.fn().mockResolvedValue({ items: [] })
+    const api = harness({ request } as unknown as HermesGateway, 'C:\\repos\\alpha')
+
+    await completions(api, 'project-skill')
+
+    expect(request).toHaveBeenCalledWith('complete.slash', {
+      cwd: 'C:\\repos\\alpha',
+      text: '/project-skill'
+    })
+  })
+
   it('serves the bare-slash catalog from cache instead of re-requesting it', async () => {
     const request = vi.fn().mockResolvedValue(CATALOG)
     const api = harness({ request } as unknown as HermesGateway)
