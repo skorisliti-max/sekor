@@ -10,6 +10,7 @@ Covers:
 """
 
 import asyncio
+import hashlib
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -804,5 +805,343 @@ class TestRunsProviderAuthFailure:
                     await asyncio.sleep(0.05)
 
                 assert status["status"] == "failed"
-                assert status["error"] == "⚠️ Provider authentication failed: No credentials found for provider 'nous'"
+                assert (
+                    status["error"]
+                    == "⚠️ Provider authentication failed: No credentials found for provider 'nous'"
+                )
                 assert status["last_event"] == "run.failed"
+
+
+# ---------------------------------------------------------------------------
+# POST /v1/runs idempotency
+# ---------------------------------------------------------------------------
+
+
+def _use_idempotency_db(adapter, path):
+    from gateway.platforms.api_server import RunIdempotencyStore
+
+    adapter._run_idempotency_store.close()
+    adapter._run_idempotency_store = RunIdempotencyStore(str(path))
+
+
+class TestRunIdempotency:
+    @pytest.mark.asyncio
+    async def test_sequential_duplicate_reuses_original(self, adapter, tmp_path):
+        _use_idempotency_db(adapter, tmp_path / "idem.db")
+        app = _create_runs_app(adapter)
+        calls = 0
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as create:
+                agent = MagicMock()
+
+                def run(**kwargs):
+                    nonlocal calls
+                    calls += 1
+                    return {"final_response": "done"}
+
+                agent.run_conversation.side_effect = run
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+                headers = {"Idempotency-Key": "retry-1"}
+                first = await cli.post(
+                    "/v1/runs", json={"input": "hello"}, headers=headers
+                )
+                second = await cli.post(
+                    "/v1/runs", json={"input": "hello"}, headers=headers
+                )
+                assert first.status == second.status == 202
+                assert (await first.json())["run_id"] == (await second.json())["run_id"]
+                assert second.headers["Idempotency-Replayed"] == "true"
+                await asyncio.sleep(0.1)
+        assert calls == 1
+
+    @pytest.mark.asyncio
+    async def test_changed_payload_conflicts(self, adapter, tmp_path):
+        _use_idempotency_db(adapter, tmp_path / "idem.db")
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as create:
+                agent = MagicMock()
+                agent.run_conversation.return_value = {"final_response": "done"}
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+                headers = {"Idempotency-Key": "same-key"}
+                assert (
+                    await cli.post("/v1/runs", json={"input": "one"}, headers=headers)
+                ).status == 202
+                conflict = await cli.post(
+                    "/v1/runs", json={"input": "two"}, headers=headers
+                )
+                assert conflict.status == 409
+                assert (await conflict.json())["error"][
+                    "code"
+                ] == "idempotency_key_conflict"
+
+    @pytest.mark.asyncio
+    async def test_concurrent_duplicate_starts_once(self, adapter, tmp_path):
+        _use_idempotency_db(adapter, tmp_path / "idem.db")
+        app = _create_runs_app(adapter)
+        calls = 0
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as create:
+                agent = MagicMock()
+
+                def run(**kwargs):
+                    nonlocal calls
+                    calls += 1
+                    time.sleep(0.05)
+                    return {"final_response": "done"}
+
+                agent.run_conversation.side_effect = run
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+
+                async def post():
+                    response = await cli.post(
+                        "/v1/runs",
+                        json={"input": "race"},
+                        headers={"Idempotency-Key": "race-key"},
+                    )
+                    return response.status, await response.json()
+
+                results = await asyncio.gather(*[post() for _ in range(8)])
+                assert {status for status, _ in results} == {202}
+                assert len({body["run_id"] for _, body in results}) == 1
+                await asyncio.sleep(0.15)
+        assert calls == 1
+
+    def test_restart_durability_and_terminal_semantics(self, tmp_path):
+        from gateway.platforms.api_server import RunIdempotencyStore
+
+        path = tmp_path / "idem.db"
+        for terminal in ("completed", "failed", "cancelled"):
+            first = RunIdempotencyStore(str(path))
+            run_id = f"run_{terminal}"
+            assert (
+                first.reserve(
+                    "tenant",
+                    terminal,
+                    "fp",
+                    run_id,
+                    {"run_id": run_id, "status": terminal},
+                )[0]
+                == "created"
+            )
+            first.close()
+            restarted = RunIdempotencyStore(str(path))
+            outcome, record = restarted.reserve(
+                "tenant", terminal, "fp", "run_new", {"status": "queued"}
+            )
+            assert outcome == "reused"
+            assert record["run_id"] == run_id
+            assert record["status"]["status"] == terminal
+            restarted.close()
+
+    def test_tenant_isolation_and_retention(self, tmp_path):
+        from gateway.platforms.api_server import RunIdempotencyStore
+
+        store = RunIdempotencyStore(str(tmp_path / "idem.db"))
+        assert (
+            store.reserve("tenant-a", "key", "fp-a", "run_a", {"status": "queued"})[0]
+            == "created"
+        )
+        assert (
+            store.reserve("tenant-b", "key", "fp-b", "run_b", {"status": "queued"})[0]
+            == "created"
+        )
+        store.close()
+
+    @pytest.mark.asyncio
+    async def test_missing_key_preserves_legacy_new_run_behavior(
+        self, adapter, tmp_path
+    ):
+        _use_idempotency_db(adapter, tmp_path / "idem.db")
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as create:
+                agent = MagicMock()
+                agent.run_conversation.return_value = {"final_response": "done"}
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+                first = await cli.post("/v1/runs", json={"input": "hello"})
+                second = await cli.post("/v1/runs", json={"input": "hello"})
+                assert (await first.json())["run_id"] != (await second.json())["run_id"]
+
+    @pytest.mark.asyncio
+    async def test_memory_scope_participates_in_fingerprint(
+        self, auth_adapter, tmp_path
+    ):
+        adapter = auth_adapter
+        _use_idempotency_db(adapter, tmp_path / "idem.db")
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as create:
+                agent = MagicMock()
+                agent.run_conversation.return_value = {"final_response": "done"}
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+                first_headers = {
+                    "Authorization": "Bearer sk-secret",
+                    "Idempotency-Key": "memory-scope",
+                    "X-Hermes-Session-Key": "memory-a",
+                }
+                second_headers = {
+                    "Authorization": "Bearer sk-secret",
+                    "Idempotency-Key": "memory-scope",
+                    "X-Hermes-Session-Key": "memory-b",
+                }
+                first = await cli.post(
+                    "/v1/runs", json={"input": "same"}, headers=first_headers
+                )
+                conflict = await cli.post(
+                    "/v1/runs", json={"input": "same"}, headers=second_headers
+                )
+                assert first.status == 202
+                assert conflict.status == 409
+
+    @pytest.mark.asyncio
+    async def test_replay_bypasses_concurrency_limit_and_preserves_session_header(
+        self, auth_adapter, tmp_path
+    ):
+        adapter = auth_adapter
+        _use_idempotency_db(adapter, tmp_path / "idem.db")
+        app = _create_runs_app(adapter)
+        async with TestClient(TestServer(app)) as cli:
+            with patch.object(adapter, "_create_agent") as create:
+                agent = MagicMock()
+                agent.run_conversation.return_value = {"final_response": "done"}
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+                headers = {
+                    "Authorization": "Bearer sk-secret",
+                    "Idempotency-Key": "lost-acceptance",
+                    "X-Hermes-Session-Key": "memory-a",
+                }
+                first = await cli.post(
+                    "/v1/runs", json={"input": "same"}, headers=headers
+                )
+                first_body = await first.json()
+                with patch.object(
+                    adapter,
+                    "_concurrency_limited_response",
+                    return_value=web.json_response({"error": "full"}, status=429),
+                ):
+                    replay = await cli.post(
+                        "/v1/runs", json={"input": "same"}, headers=headers
+                    )
+                replay_body = await replay.json()
+                assert replay.status == 202
+                assert replay_body["run_id"] == first_body["run_id"]
+                assert replay_body["replayed"] is True
+                assert replay.headers["X-Hermes-Session-Key"] == "memory-a"
+
+    @pytest.mark.asyncio
+    async def test_direct_status_hydrates_after_adapter_restart(
+        self, tmp_path
+    ):
+        path = tmp_path / "idem.db"
+        first_adapter = _make_adapter()
+        _use_idempotency_db(first_adapter, path)
+        first_app = _create_runs_app(first_adapter)
+        async with TestClient(TestServer(first_app)) as cli:
+            with patch.object(first_adapter, "_create_agent") as create:
+                agent = MagicMock()
+                agent.run_conversation.return_value = {"final_response": "done"}
+                agent.session_prompt_tokens = agent.session_completion_tokens = (
+                    agent.session_total_tokens
+                ) = 0
+                create.return_value = agent
+                started = await cli.post(
+                    "/v1/runs",
+                    json={"input": "same"},
+                    headers={"Idempotency-Key": "restart-status"},
+                )
+                run_id = (await started.json())["run_id"]
+                for _ in range(40):
+                    status = await cli.get(f"/v1/runs/{run_id}")
+                    if (await status.json()).get("status") == "completed":
+                        break
+                    await asyncio.sleep(0.05)
+        first_adapter._run_idempotency_store.close()
+
+        restarted = _make_adapter()
+        _use_idempotency_db(restarted, path)
+        restarted_app = _create_runs_app(restarted)
+        async with TestClient(TestServer(restarted_app)) as cli:
+            status = await cli.get(f"/v1/runs/{run_id}")
+            body = await status.json()
+        assert status.status == 200
+        assert body["status"] == "completed"
+        assert body["output"] == "done"
+
+    @pytest.mark.asyncio
+    async def test_dead_owner_nonterminal_status_becomes_interrupted(
+        self, tmp_path
+    ):
+        from gateway.platforms.api_server import RunIdempotencyStore
+
+        path = tmp_path / "idem.db"
+        scope = hashlib.sha256(
+            "default\0unauthenticated-test-listener".encode()
+        ).hexdigest()
+        store = RunIdempotencyStore(str(path))
+        store.reserve(
+            scope,
+            "stale-run",
+            "fingerprint",
+            "run_stale",
+            {"run_id": "run_stale", "status": "running"},
+            owner_pid=999_999_999,
+            owner_started=1,
+        )
+        store.close()
+
+        restarted = _make_adapter()
+        _use_idempotency_db(restarted, path)
+        app = _create_runs_app(restarted)
+        async with TestClient(TestServer(app)) as cli:
+            response = await cli.get("/v1/runs/run_stale")
+            body = await response.json()
+        assert response.status == 200
+        assert body["status"] == "interrupted"
+        assert body["last_event"] == "run.interrupted"
+
+    def test_progress_event_does_not_fsync_unchanged_running_status(self, adapter):
+        adapter._run_statuses["run_progress"] = {
+            "run_id": "run_progress",
+            "status": "running",
+        }
+        adapter._run_idempotency_ids.add("run_progress")
+        adapter._run_idempotency_store.update_status = MagicMock()
+
+        adapter._set_run_status(
+            "run_progress", "running", last_event="tool.completed"
+        )
+
+        adapter._run_idempotency_store.update_status.assert_not_called()
+
+    def test_status_sweep_prunes_in_memory_ownership_mirrors(self, adapter):
+        adapter._run_statuses["run_old"] = {
+            "status": "completed",
+            "updated_at": 1,
+        }
+        adapter._run_idempotency_ids.add("run_old")
+        adapter._run_owners["run_old"] = "scope"
+
+        adapter._sweep_orphaned_runs_once(adapter._RUN_STATUS_TTL + 2)
+
+        assert "run_old" not in adapter._run_statuses
+        assert "run_old" not in adapter._run_idempotency_ids
+        assert "run_old" not in adapter._run_owners

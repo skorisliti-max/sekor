@@ -145,6 +145,8 @@ from gateway.platforms.base import (
     is_network_accessible,
     validate_media_delivery_path,
 )
+# Re-exported here for existing imports and constructor monkeypatches.
+from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore
 from agent.redact import redact_sensitive_text
 from agent.interrupt_compat import request_hard_interrupt
 from gateway.readiness import collect_runtime_readiness
@@ -1547,6 +1549,18 @@ class APIServerAdapter(BasePlatformAdapter):
         self._runner: Optional["web.AppRunner"] = None
         self._site: Optional["web.TCPSite"] = None
         self._response_store = ResponseStore()
+        self._run_idempotency_store = RunIdempotencyStore()
+        self._run_idempotency_ids: set[str] = set()
+        self._run_owners: Dict[str, str] = {}
+        self._run_owner_pid = os.getpid()
+        try:
+            from gateway.status import get_process_start_time
+
+            self._run_owner_started = int(
+                get_process_start_time(self._run_owner_pid) or 0
+            )
+        except Exception:
+            self._run_owner_started = 0
         # Active run streams: run_id -> asyncio.Queue of SSE event dicts
         self._run_streams: Dict[str, "asyncio.Queue[Optional[Dict]]"] = {}
         # Creation timestamps for orphaned-run TTL sweep
@@ -5299,23 +5313,41 @@ class APIServerAdapter(BasePlatformAdapter):
         if idempotency_key:
             fp = _make_request_fingerprint(
                 body,
-                keys=["model", "provider", "model_options", "messages", "tools", "tool_choice", "stream"],
+                keys=[
+                    "model",
+                    "provider",
+                    "model_options",
+                    "messages",
+                    "tools",
+                    "tool_choice",
+                    "stream",
+                ],
             )
             try:
-                result, usage = await _idem_cache.get_or_set(idempotency_key, fp, _compute_completion)
+                result, usage = await _idem_cache.get_or_set(
+                    idempotency_key, fp, _compute_completion
+                )
             except Exception as e:
-                logger.error("Error running agent for chat completions: %s", e, exc_info=True)
+                logger.error(
+                    "Error running agent for chat completions: %s", e, exc_info=True
+                )
                 return web.json_response(
-                    _openai_error(f"Internal server error: {e}", err_type="server_error"),
+                    _openai_error(
+                        f"Internal server error: {e}", err_type="server_error"
+                    ),
                     status=500,
                 )
         else:
             try:
                 result, usage = await _compute_completion()
             except Exception as e:
-                logger.error("Error running agent for chat completions: %s", e, exc_info=True)
+                logger.error(
+                    "Error running agent for chat completions: %s", e, exc_info=True
+                )
                 return web.json_response(
-                    _openai_error(f"Internal server error: {e}", err_type="server_error"),
+                    _openai_error(
+                        f"Internal server error: {e}", err_type="server_error"
+                    ),
                     status=500,
                 )
 
@@ -6436,11 +6468,15 @@ class APIServerAdapter(BasePlatformAdapter):
                 ],
             )
             try:
-                result, usage = await _idem_cache.get_or_set(idempotency_key, fp, _compute_response)
+                result, usage = await _idem_cache.get_or_set(
+                    idempotency_key, fp, _compute_response
+                )
             except Exception as e:
                 logger.error("Error running agent for responses: %s", e, exc_info=True)
                 return web.json_response(
-                    _openai_error(f"Internal server error: {e}", err_type="server_error"),
+                    _openai_error(
+                        f"Internal server error: {e}", err_type="server_error"
+                    ),
                     status=500,
                 )
         else:
@@ -7464,6 +7500,8 @@ class APIServerAdapter(BasePlatformAdapter):
         """Update pollable run status without exposing private agent objects."""
         now = time.time()
         current = self._run_statuses.get(run_id, {})
+        previous_status = str(current.get("status") or "")
+        field_names = set(fields)
         current.update({
             "object": "hermes.run",
             "run_id": run_id,
@@ -7473,10 +7511,26 @@ class APIServerAdapter(BasePlatformAdapter):
         current.setdefault("created_at", fields.pop("created_at", now))
         current.update(fields)
         self._run_statuses[run_id] = current
+        should_persist = (
+            status != previous_status
+            or status in {"completed", "failed", "cancelled", "interrupted"}
+            or bool(
+                field_names
+                & {"output", "error", "usage", "pending_steer", "session_id"}
+            )
+        )
+        if run_id in self._run_idempotency_ids and should_persist:
+            try:
+                self._run_idempotency_store.update_status(run_id, current)
+            except Exception:
+                logger.exception(
+                    "[api_server] failed to persist idempotent run status %s", run_id
+                )
         return current
 
     def _make_run_event_callback(self, run_id: str, loop: "asyncio.AbstractEventLoop"):
         """Return a tool_progress_callback that pushes structured events to the run's SSE queue."""
+
         def _push(event: Dict[str, Any]) -> None:
             self._set_run_status(
                 run_id,
@@ -7568,6 +7622,64 @@ class APIServerAdapter(BasePlatformAdapter):
 
         return _callback
 
+    def _run_idempotency_scope(self, request: "web.Request") -> str:
+        """Opaque auth/profile namespace; never persist bearer credentials."""
+        profile = _api_request_profile.get() or "default"
+        expected_key = self._expected_api_key()
+        identity = expected_key or "unauthenticated-test-listener"
+        return hashlib.sha256(f"{profile}\0{identity}".encode()).hexdigest()
+
+    def _durable_run_status(
+        self, request: "web.Request", run_id: str
+    ) -> Dict[str, Any] | None:
+        """Hydrate a scoped run status and fail stale owners closed."""
+        status = self._run_statuses.get(run_id)
+        if status is not None:
+            return status
+
+        scope = self._run_idempotency_scope(request)
+        record = self._run_idempotency_store.status_for_run(scope, run_id)
+        if record is None:
+            return None
+
+        status = dict(record["status"])
+        owner_pid = int(record.get("owner_pid") or 0)
+        owner_started = int(record.get("owner_started") or 0)
+        nonterminal = status.get("status") not in {
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+        }
+        owner_alive = False
+        if owner_pid > 0:
+            try:
+                from gateway.status import _pid_exists, get_process_start_time
+
+                owner_alive = bool(_pid_exists(owner_pid))
+                if owner_alive and owner_started:
+                    owner_alive = (
+                        int(get_process_start_time(owner_pid) or 0) == owner_started
+                    )
+            except Exception:
+                owner_alive = False
+
+        if nonterminal and not owner_alive:
+            status.update(
+                {
+                    "status": "interrupted",
+                    "error": "The gateway restarted before this run settled.",
+                    "last_event": "run.interrupted",
+                    "updated_at": time.time(),
+                }
+            )
+            self._run_idempotency_store.update_status(run_id, status)
+
+        self._run_statuses[run_id] = status
+        self._run_idempotency_ids.add(run_id)
+        self._run_owners[run_id] = scope
+        return status
+
     @_admit_api_agent_request
     async def _handle_runs(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs — start an agent run, return run_id immediately."""
@@ -7576,24 +7688,57 @@ class APIServerAdapter(BasePlatformAdapter):
         if key_err is not None:
             return key_err
 
-        # Enforce concurrency limit (shared across all agent-serving
-        # endpoints; configurable via gateway.api_server.max_concurrent_runs).
-        limited = self._concurrency_limited_response()
-        if limited is not None:
-            return limited
-
         try:
             body = await request.json()
         except Exception:
             return web.json_response(_openai_error("Invalid JSON"), status=400)
 
+        idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+        if idempotency_key and (
+            len(idempotency_key) > 255
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in idempotency_key)
+        ):
+            return web.json_response(
+                _openai_error(
+                    "Idempotency-Key must be 1-255 visible ASCII characters",
+                    code="invalid_idempotency_key",
+                ),
+                status=400,
+            )
+        idempotency_scope = (
+            self._run_idempotency_scope(request) if idempotency_key else ""
+        )
+        idempotency_fingerprint = (
+            hashlib.sha256(
+                json.dumps(
+                    {
+                        "body": body,
+                        "gateway_session_key": gateway_session_key or "",
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode()
+            ).hexdigest()
+            if idempotency_key
+            else ""
+        )
+
         raw_input = body.get("input")
         if not raw_input:
             return web.json_response(_openai_error("Missing 'input' field"), status=400)
 
-        user_message = raw_input if isinstance(raw_input, str) else (raw_input[-1].get("content", "") if isinstance(raw_input, list) else "")
+        user_message = (
+            raw_input
+            if isinstance(raw_input, str)
+            else (
+                raw_input[-1].get("content", "") if isinstance(raw_input, list) else ""
+            )
+        )
         if not user_message:
-            return web.json_response(_openai_error("No user message found in input"), status=400)
+            return web.json_response(
+                _openai_error("No user message found in input"), status=400
+            )
 
         instructions = body.get("instructions")
         previous_response_id = body.get("previous_response_id")
@@ -7655,7 +7800,51 @@ class APIServerAdapter(BasePlatformAdapter):
         if selection_error:
             return web.json_response(_openai_error(selection_error), status=400)
 
+        # A lost-acceptance replay must resolve even while the original run
+        # consumes the final concurrency slot. This read does not reserve a
+        # missing key; the atomic reserve below closes the concurrent-miss race.
+        if idempotency_key:
+            outcome, record = self._run_idempotency_store.lookup(
+                idempotency_scope, idempotency_key, idempotency_fingerprint
+            )
+            if outcome == "conflict":
+                return web.json_response(
+                    _openai_error(
+                        "Idempotency-Key was already used with a different request payload",
+                        code="idempotency_key_conflict",
+                    ),
+                    status=409,
+                )
+            if outcome == "reused" and record is not None:
+                original_id = str(record["run_id"])
+                status = self._durable_run_status(request, original_id) or record[
+                    "status"
+                ]
+                headers = {"Idempotency-Replayed": "true"}
+                if gateway_session_key:
+                    headers["X-Hermes-Session-Key"] = gateway_session_key
+                return web.json_response(
+                    {
+                        "run_id": original_id,
+                        "status": status.get("status", "queued"),
+                        "replayed": True,
+                    },
+                    status=202,
+                    headers=headers,
+                )
+
+        # Enforce concurrency only for a genuinely new run.
+        limited = self._concurrency_limited_response()
+        if limited is not None:
+            return limited
+
+        if not conversation_history and session_id and not previous_response_id:
+            conversation_history = await self._conversation_history_for_session(
+                str(session_id)
+            )
+
         run_id = f"run_{uuid.uuid4().hex}"
+        self._run_owners[run_id] = self._run_idempotency_scope(request)
         session_id = session_id or run_id
         # Approval queues gate host-side tool execution and must be isolated
         # per API run.  Client-provided session IDs and memory session keys are
@@ -7694,13 +7883,53 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception:
                 pass
 
-        self._set_run_status(
+        initial_status = self._set_run_status(
             run_id,
             "queued",
             created_at=created_at,
             session_id=session_id,
             model=body.get("model", self._model_name),
         )
+        if idempotency_key:
+            outcome, record = self._run_idempotency_store.reserve(
+                idempotency_scope,
+                idempotency_key,
+                idempotency_fingerprint,
+                run_id,
+                initial_status,
+                owner_pid=self._run_owner_pid,
+                owner_started=self._run_owner_started,
+            )
+            if outcome != "created":
+                self._run_streams.pop(run_id, None)
+                self._run_streams_created.pop(run_id, None)
+                self._run_approval_sessions.pop(run_id, None)
+                self._run_statuses.pop(run_id, None)
+                self._run_owners.pop(run_id, None)
+                if outcome == "conflict":
+                    return web.json_response(
+                        _openai_error(
+                            "Idempotency-Key was already used with a different request payload",
+                            code="idempotency_key_conflict",
+                        ), status=409,
+                    )
+                original_id = record["run_id"]
+                replay_status = self._durable_run_status(request, original_id) or record[
+                    "status"
+                ]
+                headers = {"Idempotency-Replayed": "true"}
+                if gateway_session_key:
+                    headers["X-Hermes-Session-Key"] = gateway_session_key
+                return web.json_response(
+                    {
+                        "run_id": original_id,
+                        "status": replay_status.get("status", "queued"),
+                        "replayed": True,
+                    },
+                    status=202,
+                    headers=headers,
+                )
+            self._run_idempotency_ids.add(run_id)
 
         # Background task outlives the HTTP response (and thus the middleware
         # profile scope). Capture now and re-enter inside the task/executor.
@@ -7992,9 +8221,24 @@ class APIServerAdapter(BasePlatformAdapter):
             {"X-Hermes-Session-Key": gateway_session_key} if gateway_session_key else {}
         )
         return web.json_response(
-            {"run_id": run_id, "status": "started"},
+            {"run_id": run_id, "status": "started", "replayed": False},
             status=202,
             headers=response_headers,
+        )
+
+    def _request_owns_run(self, request: "web.Request", run_id: str) -> bool:
+        scope = self._run_idempotency_scope(request)
+        owner = self._run_owners.get(run_id)
+        if owner is None and (
+            run_id in self._run_statuses
+            or run_id in self._active_run_agents
+            or run_id in self._active_run_tasks
+        ):
+            # Backward compatibility for statuses created by older/in-process
+            # integrations before ownership tracking was introduced.
+            return True
+        return owner == scope or (
+            owner is None and self._run_idempotency_store.owns_run(scope, run_id)
         )
 
     async def _handle_get_run(self, request: "web.Request") -> "web.Response":
@@ -8004,7 +8248,18 @@ class APIServerAdapter(BasePlatformAdapter):
             return auth_err
 
         run_id = request.match_info["run_id"]
-        status = self._run_statuses.get(run_id)
+        if not self._request_owns_run(request, run_id):
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+        agent = self._active_run_agents.get(run_id)
+        task = self._active_run_tasks.get(run_id)
+        status = self._durable_run_status(request, run_id)
+        if status is None and (agent is not None or task is not None):
+            # Compatibility for in-process integrations that registered the
+            # active run object before pollable status existed.
+            status = self._set_run_status(run_id, "running")
         if status is None:
             return web.json_response(
                 _openai_error(f"Run not found: {run_id}", code="run_not_found"),
@@ -8019,6 +8274,11 @@ class APIServerAdapter(BasePlatformAdapter):
             return auth_err
 
         run_id = request.match_info["run_id"]
+        if not self._request_owns_run(request, run_id):
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
 
         # Allow subscribing slightly before the run is registered (race condition window)
         for _ in range(20):
@@ -8071,7 +8331,12 @@ class APIServerAdapter(BasePlatformAdapter):
             return auth_err
 
         run_id = request.match_info["run_id"]
-        status = self._run_statuses.get(run_id)
+        if not self._request_owns_run(request, run_id):
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+        status = self._durable_run_status(request, run_id)
         if status is None:
             return web.json_response(
                 _openai_error(f"Run not found: {run_id}", code="run_not_found"),
@@ -8159,9 +8424,17 @@ class APIServerAdapter(BasePlatformAdapter):
             return auth_err
 
         run_id = request.match_info["run_id"]
-        status = self._run_statuses.get(run_id)
+        if not self._request_owns_run(request, run_id):
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+        status = self._durable_run_status(request, run_id)
         if status is None:
-            return web.json_response(_openai_error(f"Run not found: {run_id}", code="run_not_found"), status=404)
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
         # Only genuinely running runs are steerable.  /stop retains agent/task
         # refs during cooperative shutdown, so the status gate (not the mere
         # presence of an agent ref) is what rejects stop-then-steer.
@@ -8219,11 +8492,39 @@ class APIServerAdapter(BasePlatformAdapter):
             return auth_err
 
         run_id = request.match_info["run_id"]
+        if not self._request_owns_run(request, run_id):
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
         agent = self._active_run_agents.get(run_id)
         task = self._active_run_tasks.get(run_id)
+        status = self._durable_run_status(request, run_id)
+        if status is None and (agent is not None or task is not None):
+            # Compatibility for in-process integrations that registered the
+            # active run object before pollable status existed.
+            status = self._set_run_status(run_id, "running")
+        if status is None:
+            return web.json_response(
+                _openai_error(f"Run not found: {run_id}", code="run_not_found"),
+                status=404,
+            )
+        if status.get("status") in {
+            "completed",
+            "failed",
+            "cancelled",
+            "interrupted",
+        }:
+            return web.json_response(status)
 
         if agent is None and task is None:
-            return web.json_response(_openai_error(f"Run not found: {run_id}", code="run_not_found"), status=404)
+            return web.json_response(
+                _openai_error(
+                    f"Run is not active in this gateway process: {run_id}",
+                    code="run_not_active",
+                ),
+                status=409,
+            )
 
         self._set_run_status(run_id, "stopping", last_event="run.stopping")
         self._stopping_run_ids.add(run_id)
@@ -8291,6 +8592,8 @@ class APIServerAdapter(BasePlatformAdapter):
         ]
         for run_id in stale_statuses:
             self._run_statuses.pop(run_id, None)
+            self._run_idempotency_ids.discard(run_id)
+            self._run_owners.pop(run_id, None)
 
     # ------------------------------------------------------------------
     # BasePlatformAdapter interface
@@ -8518,6 +8821,14 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception:
                 logger.debug(
                     "Failed to close response store for %s", self.name, exc_info=True,
+                )
+        run_idempotency_store = getattr(self, "_run_idempotency_store", None)
+        if run_idempotency_store is not None:
+            try:
+                run_idempotency_store.close()
+            except Exception:
+                logger.debug(
+                    "Failed to close run idempotency store for %s", self.name, exc_info=True,
                 )
         try:
             if self._site:
