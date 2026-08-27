@@ -40,3 +40,36 @@ test('source contract: every selected machine is persisted in the durable room r
   assert.match(pluginSource, /room\.members = roomMembers/)
   assert.doesNotMatch(pluginSource, /const remoteMembers = selected/)
 })
+
+test('source contract: creation negotiates continuity without exposing routing jargon', () => {
+  assert.match(pluginSource, /resolveAutonomousRoomPlan\(selected/)
+  assert.match(pluginSource, /describeAutonomousRoomPlan\(plan/)
+  assert.match(pluginSource, /const scopedTargetUrl = hostedClient\.profileScopedRoomLinkEndpoint/)
+  assert.match(pluginSource, /describeHostedRoomCreationError\(error\)/)
+  assert.match(pluginSource, /setKeepRunning\(copy\.defaultEnabled && keepRunningPreference\.current !== 'off'\)/)
+  assert.match(pluginSource, /withHostedRoomProbeTimeout\(Promise\.all/)
+  assert.match(pluginSource, /disabled: !canCreate \|\| createPending \|\| hostProbePending/)
+  assert.match(pluginSource, /jsxs\('details'/)
+  assert.match(pluginSource, /'Advanced'/)
+  assert.match(pluginSource, /'groups\.peer\.invite'/)
+  assert.match(pluginSource, /'groups\.peer\.register'/)
+  assert.match(pluginSource, /Checking room continuity/)
+  assert.doesNotMatch(pluginSource, /children: 'RoomLink'/)
+  assert.doesNotMatch(pluginSource, /children: 'Peer transport'/)
+})
+
+test('source contract: an admitted autonomous room must roll back before any Desktop fallback', () => {
+  assert.match(pluginSource, /kind: 'home-disband'/)
+  assert.match(pluginSource, /cancelId: `rollback-\$\{roomId\}`/)
+  assert.match(pluginSource, /HOSTED_ROOM_CLEANUP_KEY/)
+  assert.match(pluginSource, /await releaseHostedRoomCleanup\(roomId\)/)
+  assert.match(pluginSource, /await armHostedRoomCleanup\(roomId\)/)
+  assert.match(pluginSource, /'groups\.peer\.revoke'/)
+  assert.match(
+    pluginSource,
+    /try \{[\s\S]*?'groups\.peer\.invite'[\s\S]*?'groups\.create'[\s\S]*?'groups\.peer\.register'[\s\S]*?catch \(error\)/
+  )
+  assert.match(pluginSource, /hostedClient\?\.describeHostedRoomCreationError\(error\)/)
+  assert.match(pluginSource, /const rawError = error instanceof Error \? error\.message/)
+  assert.doesNotMatch(pluginSource, /Room created\. Keep Desktop open until its gateways are ready\./)
+})

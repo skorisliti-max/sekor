@@ -42,6 +42,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  ErrorState,
   GlyphSpinner,
   haptic,
   host,
@@ -564,6 +565,21 @@ const groupChatSyncRetryTimers = new Map()
 const groupChatSyncRetryCounts = new Map()
 let groupChatSyncDisposed = false
 
+const HOSTED_ROOM_OUTBOX_KEY = 'hosted-room-outbox-v1'
+const HOSTED_ROOM_CLEANUP_KEY = 'hosted-room-cleanup-v1'
+const HOSTED_ROOM_CLEANUP_LIMIT = 128
+const HOSTED_ROOM_SYNC_INTERVAL_MS = 5000
+const HOSTED_ROOM_UNSUPPORTED_REPROBE_MS = 30000
+const $hostedRoomCapabilities = atom({})
+const $hostedRoomOutbox = atom({ version: 1, commands: [] })
+const $hostedRoomCleanup = atom({ version: 1, operations: [] })
+let hostedRoomSyncTimer = null
+let hostedRoomSyncRunning = false
+let hostedRoomSyncDisposed = false
+let hostedCleanupDispatching = false
+const hostedAuthorityRoutes = new Map()
+const hostedCapabilityRetryAt = new Map()
+
 /** Conservative byte count for the gateway's ensure_ascii JSON encoding.
  *  Python also inserts separator spaces, so reserve one extra byte per JS
  *  structural separator on top of escaped Unicode code-point widths. */
@@ -597,6 +613,69 @@ function groupChatRoomKey(name, room) {
   return typeof room?.roomId === 'string' && room.roomId
     ? `id:${room.roomId}`
     : `name:${String(name)}`
+}
+
+/** Gateway id/label for a backend-hosted room. The field is additive in the
+ *  v3 projection; older clients ignore it, while hosted-aware clients must
+ *  never start a second local round driver for the same room. */
+function groupChatHostedGateway(room) {
+  return typeof room?.hosted === 'string' ? room.hosted.trim().slice(0, 128) : ''
+}
+
+/** Monotonic fencing epoch for the hosted room authority. Draft rooms that
+ *  predate the field are epoch 1; local rooms have no hosted epoch. */
+function groupChatHostedEpoch(room) {
+  const epoch = Number(room?.hostedEpoch || 0)
+  if (Number.isSafeInteger(epoch) && epoch >= 1) {
+    return epoch
+  }
+  return groupChatHostedGateway(room) ? 1 : 0
+}
+
+/** Apply an authority coordinate read directly from ``groups.state``.
+ *  Display projections are client-writable caches and must never call this
+ *  helper. Only a higher server-issued epoch may replace an existing owner. */
+function applyHostedRoomAuthority(room, serverRoom) {
+  const authorityGateway = groupChatHostedGateway({ hosted: serverRoom?.authority_gateway_id })
+  const authorityEpoch = Number(serverRoom?.authority_epoch || 0)
+  const roomId = typeof room?.roomId === 'string' ? room.roomId : ''
+  const serverRoomId = typeof serverRoom?.room_id === 'string' ? serverRoom.room_id : ''
+
+  if (
+    !authorityGateway ||
+    !Number.isSafeInteger(authorityEpoch) ||
+    authorityEpoch < 1 ||
+    (roomId && serverRoomId && roomId !== serverRoomId)
+  ) {
+    return room
+  }
+
+  const currentGateway = groupChatHostedGateway(room)
+  const currentEpoch = groupChatHostedEpoch(room)
+  const claim = serverRoom?.authority_claim
+  const claimPayload = claim?.payload
+  const transferProven = Boolean(
+    claim?.kind === 'authority.claimed' &&
+      claim?.actor?.kind === 'system' &&
+      claim?.actor?.id === 'authority-control' &&
+      Number(claim?.authority_epoch || 0) === authorityEpoch &&
+      claimPayload?.previous_gateway_id === currentGateway &&
+      claimPayload?.authority_gateway_id === authorityGateway &&
+      Number(claimPayload?.authority_epoch || 0) === authorityEpoch
+  )
+  if (
+    currentEpoch > authorityEpoch ||
+    (currentGateway && currentGateway !== authorityGateway && !transferProven) ||
+    (currentEpoch === authorityEpoch && currentGateway && currentGateway !== authorityGateway)
+  ) {
+    return room
+  }
+
+  return {
+    ...room,
+    hosted: authorityGateway,
+    hostedEpoch: authorityEpoch
+  }
 }
 
 /** Lift any historical projection shape (v1 wall-clock, v2 name-keyed) to
@@ -660,6 +739,7 @@ function groupChatSyncSnapshot(all = $groupChats.get(), deleted = {}) {
   for (const [name, room] of ranked) {
     const log = room.log.slice(-GROUP_CHAT_SYNC_MESSAGES).map(entry => ({
       ...(entry?.id ? { id: String(entry.id).slice(0, 160) } : {}),
+      ...(groupChatSyncSequence(entry) !== null ? { seq: groupChatSyncSequence(entry) } : {}),
       from: {
         kind: entry?.from?.kind === 'member' ? 'member' : 'user',
         name: String(entry?.from?.name || (entry?.from?.kind === 'member' ? 'Bot' : 'You')).slice(0, 128),
@@ -672,6 +752,11 @@ function groupChatSyncSnapshot(all = $groupChats.get(), deleted = {}) {
     const compact = {
       name: String(name).slice(0, 64),
       ...(typeof room?.roomId === 'string' && room.roomId ? { roomId: String(room.roomId).slice(0, 128) } : {}),
+      // Presence is the compatibility contract: current clients always emit
+      // a value or null. Older clients omit the unknown field, which must not
+      // be interpreted as moving a hosted room back to local execution.
+      hosted: groupChatHostedGateway(room) || null,
+      hostedEpoch: groupChatHostedEpoch(room) || null,
       log,
       revision: Math.max(0, Number(room?.syncRevision ?? room?.revision ?? 0)),
       members: (Array.isArray(room.members) ? room.members : []).slice(0, GROUP_CHAT_MAX_MEMBERS).map(member => ({
@@ -704,9 +789,20 @@ function groupChatSyncSnapshot(all = $groupChats.get(), deleted = {}) {
 }
 
 function groupChatSyncEntryKey(entry) {
+  const seq = groupChatSyncSequence(entry)
+
+  if (seq !== null) {
+    return `seq:${seq}`
+  }
+
   if (entry?.id) {
     return `id:${String(entry.id)}`
   }
+
+  return groupChatSyncFallbackKey(entry)
+}
+
+function groupChatSyncFallbackKey(entry) {
   return JSON.stringify([
     Number(entry?.at || 0),
     String(entry?.from?.kind || ''),
@@ -722,6 +818,96 @@ function groupChatSyncEntryKey(entry) {
     String(entry?.thread || 'legacy').replace(/^legacy-\d+$/, 'legacy'),
     String(entry?.text || '')
   ])
+}
+
+function groupChatSyncSequence(entry) {
+  const seq = Number(entry?.seq)
+
+  return Number.isSafeInteger(seq) && seq > 0 ? seq : null
+}
+
+function groupChatSyncEventId(entry) {
+  return String(entry?.id || entry?.eventId || '')
+}
+
+/** Hosted gateway logs carry a monotonic per-room sequence. Prefer it when
+ *  both entries have one; legacy/local entries keep their existing time/key
+ *  order until migration assigns them a sequence. */
+function compareGroupChatSyncEntries(left, right) {
+  const leftSeq = groupChatSyncSequence(left)
+  const rightSeq = groupChatSyncSequence(right)
+
+  if (leftSeq !== null && rightSeq !== null) {
+    return leftSeq - rightSeq || groupChatSyncEntryKey(left).localeCompare(groupChatSyncEntryKey(right))
+  }
+
+  const byTime = Number(left?.at || 0) - Number(right?.at || 0)
+
+  return byTime || groupChatSyncEntryKey(left).localeCompare(groupChatSyncEntryKey(right))
+}
+
+/** Union gateway replay with a legacy/local mirror without duplicating the
+ *  same event across its two identities. A hosted replay may add ``seq`` to
+ *  an entry the local room already knows by ``id``; repeated replay may also
+ *  carry different transport ids for the same authoritative sequence. Keep
+ *  both indexes while preferring the gateway sequence for ordering. */
+function mergeGroupChatSyncEntries(...logs) {
+  const entries = []
+  const byId = new Map()
+  const bySeq = new Map()
+  const byFallback = new Map()
+
+  const remember = (entry, index) => {
+    const id = groupChatSyncEventId(entry)
+    const seq = groupChatSyncSequence(entry)
+
+    if (id) {
+      byId.set(id, index)
+    }
+
+    if (seq !== null) {
+      bySeq.set(seq, index)
+    }
+
+    byFallback.set(groupChatSyncFallbackKey(entry), index)
+  }
+
+  for (const entry of logs.flat()) {
+    const id = groupChatSyncEventId(entry)
+    const seq = groupChatSyncSequence(entry)
+    let index = id ? byId.get(id) : undefined
+
+    if (index === undefined && seq !== null) {
+      index = bySeq.get(seq)
+    }
+
+    if (index === undefined) {
+      index = byFallback.get(groupChatSyncFallbackKey(entry))
+    }
+
+    if (index === undefined) {
+      index = entries.length
+      entries.push(entry)
+      remember(entry, index)
+      continue
+    }
+
+    const prior = entries[index]
+    const authoritativeSeq = groupChatSyncSequence(prior) ?? seq
+    const merged = {
+      ...prior,
+      ...entry,
+      ...(prior?.images && !entry?.images ? { images: prior.images } : {}),
+      ...(prior?.id && !entry?.id ? { id: prior.id } : {}),
+      ...(authoritativeSeq !== null ? { seq: authoritativeSeq } : {})
+    }
+    entries[index] = merged
+    remember(prior, index)
+    remember(entry, index)
+    remember(merged, index)
+  }
+
+  return entries.sort(compareGroupChatSyncEntries)
 }
 
 function groupChatSyncMemberKey(member) {
@@ -804,24 +990,48 @@ function mergeGroupChatSyncSnapshots(
     const localRevision = changed.has(key)
       ? Math.max(0, Number(writeRevision || 0))
       : Math.max(0, Number(localRoom?.revision || 0))
-    const entries = new Map()
-    for (const entry of [...(remoteRoom?.log || []), ...(localRoom?.log || [])]) {
-      entries.set(groupChatSyncEntryKey(entry), entry)
-    }
+    const entries = mergeGroupChatSyncEntries(remoteRoom?.log || [], localRoom?.log || [])
 
     // Identity fields (display name, membership, picture) follow the higher
     // revision; a tie unions members and prefers the local writer's fields.
     let identity
     let members
     let image
+    let hosted
+    let hostedEpoch = 0
+    let hostedPresent = false
+    const remoteHostedPresent = Object.prototype.hasOwnProperty.call(remoteRoom || {}, 'hosted')
+    const localHostedPresent = Object.prototype.hasOwnProperty.call(localRoom || {}, 'hosted')
+    const remoteHostedEpoch = groupChatHostedEpoch(remoteRoom)
+    const localHostedEpoch = groupChatHostedEpoch(localRoom)
     if (localRevision > remoteRevision) {
       identity = localRoom
       members = [...(localRoom?.members || [])]
       image = localRoom?.image
+      if (localHostedPresent) {
+        hostedPresent = true
+        hosted = groupChatHostedGateway(localRoom)
+        hostedEpoch = groupChatHostedEpoch(localRoom)
+      } else if (remoteHostedPresent) {
+        // A newer legacy writer omitted a field it cannot understand. Keep
+        // the last explicit hosted/local statement from the other side.
+        hostedPresent = true
+        hosted = groupChatHostedGateway(remoteRoom)
+        hostedEpoch = groupChatHostedEpoch(remoteRoom)
+      }
     } else if (remoteRevision > localRevision) {
       identity = remoteRoom
       members = [...(remoteRoom?.members || [])]
       image = remoteRoom?.image
+      if (remoteHostedPresent) {
+        hostedPresent = true
+        hosted = groupChatHostedGateway(remoteRoom)
+        hostedEpoch = groupChatHostedEpoch(remoteRoom)
+      } else if (localHostedPresent) {
+        hostedPresent = true
+        hosted = groupChatHostedGateway(localRoom)
+        hostedEpoch = groupChatHostedEpoch(localRoom)
+      }
     } else {
       identity = localRoom || remoteRoom
       const byId = new Map()
@@ -830,18 +1040,34 @@ function mergeGroupChatSyncSnapshots(
       }
       members = [...byId.values()]
       image = Object.prototype.hasOwnProperty.call(localRoom || {}, 'image') ? localRoom.image : remoteRoom?.image
+      hostedPresent = localHostedPresent || remoteHostedPresent
+      hosted = localHostedPresent ? groupChatHostedGateway(localRoom) : groupChatHostedGateway(remoteRoom)
+      hostedEpoch = localHostedPresent ? groupChatHostedEpoch(localRoom) : groupChatHostedEpoch(remoteRoom)
+    }
+    // Both snapshots are client-writable display projections, not authority
+    // receipts. Keep an existing non-empty owner as a conservative execution
+    // fence; a larger client-authored epoch cannot replace or clear it.
+    const remoteHosted = groupChatHostedGateway(remoteRoom)
+    const localHosted = groupChatHostedGateway(localRoom)
+    if (remoteHosted) {
+      hostedPresent = true
+      hosted = remoteHosted
+      hostedEpoch = remoteHostedEpoch
+    } else if (localHosted) {
+      hostedPresent = true
+      hosted = localHosted
+      hostedEpoch = localHostedEpoch
     }
     rooms[key] = {
       ...(identity?.name ? { name: identity.name } : {}),
       ...(identity?.roomId || (key.startsWith('id:') ? key.slice(3) : '')
         ? { roomId: identity?.roomId || key.slice(3) }
         : {}),
-      log: [...entries.values()].sort((left, right) => {
-        const byTime = Number(left?.at || 0) - Number(right?.at || 0)
-        return byTime || groupChatSyncEntryKey(left).localeCompare(groupChatSyncEntryKey(right))
-      }),
+      log: entries,
       members,
       revision: Math.max(remoteRevision, localRevision),
+      ...(hostedPresent ? { hosted: hosted || null } : {}),
+      ...(hostedPresent ? { hostedEpoch: hostedEpoch || null } : {}),
       ...(typeof image === 'string' && image ? { image } : {})
     }
   }
@@ -963,6 +1189,14 @@ function mergeRemoteGroupChatSnapshotIntoRooms(
       }
     }
     const isPreserved = preserved.has(displayName) || (localName && preserved.has(localName))
+    const projectedAuthorityEpoch = groupChatHostedEpoch(projected)
+    const existingAuthorityEpoch = groupChatHostedEpoch(existing)
+    const projectedHosted = groupChatHostedGateway(projected)
+    const existingHosted = groupChatHostedGateway(existing)
+    // ``ui_meta`` is only a cache. It may initialize a fail-safe hosted fence,
+    // but it cannot replace or clear one already held by this runtime.
+    const cachedHosted = existingHosted || projectedHosted
+    const cachedHostedEpoch = existingHosted ? existingAuthorityEpoch : projectedAuthorityEpoch
     if (!isPreserved) {
       if (remoteRevision > localRevision) {
         members.clear()
@@ -972,12 +1206,7 @@ function mergeRemoteGroupChatSnapshotIntoRooms(
       }
     }
 
-    const log = assignLegacyThreads(
-      [...entries.values()].sort((left, right) => {
-        const byTime = Number(left?.at || 0) - Number(right?.at || 0)
-        return byTime || groupChatSyncEntryKey(left).localeCompare(groupChatSyncEntryKey(right))
-      })
-    )
+    const log = assignLegacyThreads([...entries.values()].sort(compareGroupChatSyncEntries))
     const bounded = trimGroupChatLog(log, existing.watermarks || {})
 
     // A remote rename with a higher revision moves the local record to the
@@ -1001,6 +1230,15 @@ function mergeRemoteGroupChatSnapshotIntoRooms(
         : remoteRevision >= localRevision && Object.prototype.hasOwnProperty.call(projected, 'image')
           ? projected.image || null
           : existing.image || null,
+      hosted: cachedHosted || null,
+      hostedEpoch: cachedHostedEpoch || null,
+      continuityMode:
+        ['desktop', 'gateway', 'distributed'].includes(existing.continuityMode)
+          ? existing.continuityMode
+          : cachedHosted
+            ? 'gateway'
+            : 'desktop',
+      continuityIssue: typeof existing.continuityIssue === 'string' ? existing.continuityIssue : null,
       syncRevision: isPreserved ? localRevision : Math.max(remoteRevision, localRevision),
       epoch: Number(existing.epoch || 0),
       running: Boolean(existing.running)
@@ -1051,7 +1289,9 @@ function durableGroupChatRooms(all = $groupChats.get()) {
       log: room.log,
       watermarks: room.watermarks || {},
       sessions: room.sessions || {},
+      sessionOwners: room.sessionOwners || {},
       stranded: room.stranded || {},
+      holds: room.holds || {},
       members: Array.isArray(room.members) ? room.members : [],
       // Immutable room identity: without this, a room merged in via the
       // remote-sync path (the only caller of this function) loses its
@@ -1059,12 +1299,75 @@ function durableGroupChatRooms(all = $groupChats.get()) {
       // name-keyed identity — same field updateGroupChat's inline map
       // already carries.
       roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
+      hosted: groupChatHostedGateway(room) || null,
+      hostedEpoch: groupChatHostedEpoch(room) || null,
+      hostedConnectionId:
+        typeof room.hostedConnectionId === 'string' && room.hostedConnectionId
+          ? room.hostedConnectionId
+          : null,
+      hostedSeq: Math.max(0, Number(room.hostedSeq || 0)),
+      continuityMode:
+        ['desktop', 'gateway', 'distributed'].includes(room.continuityMode)
+          ? room.continuityMode
+          : groupChatHostedGateway(room)
+            ? 'gateway'
+            : 'desktop',
+      continuityIssue: typeof room.continuityIssue === 'string' ? room.continuityIssue : null,
       image: room.image || null,
       syncRevision: Math.max(0, Number(room.syncRevision || 0))
     }
   }
 
   return durable
+}
+
+/** Rehydrate the durable room cache without weakening execution authority.
+ *  Runtime-only loop state always resets, but a hosted marker is a safety
+ *  fence: dropping it while its gateway is offline would let the renderer
+ *  start the legacy local driver after a relaunch. */
+function hydratePersistedGroupChatRooms(value) {
+  const rooms = {}
+
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return rooms
+  }
+
+  for (const [name, room] of Object.entries(value)) {
+    if (!room || !Array.isArray(room.log)) {
+      continue
+    }
+
+    rooms[name] = {
+      log: assignLegacyThreads(room.log),
+      watermarks: room.watermarks && typeof room.watermarks === 'object' ? room.watermarks : {},
+      sessions: room.sessions && typeof room.sessions === 'object' ? room.sessions : {},
+      sessionOwners: room.sessionOwners && typeof room.sessionOwners === 'object' ? room.sessionOwners : {},
+      stranded: room.stranded && typeof room.stranded === 'object' ? room.stranded : {},
+      holds: room.holds && typeof room.holds === 'object' ? room.holds : {},
+      members: Array.isArray(room.members) ? room.members : [],
+      roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
+      hosted: groupChatHostedGateway(room) || null,
+      hostedEpoch: groupChatHostedEpoch(room) || null,
+      hostedConnectionId:
+        typeof room.hostedConnectionId === 'string' && room.hostedConnectionId
+          ? room.hostedConnectionId
+          : null,
+      hostedSeq: Math.max(0, Number(room.hostedSeq || 0)),
+      continuityMode:
+        ['desktop', 'gateway', 'distributed'].includes(room.continuityMode)
+          ? room.continuityMode
+          : groupChatHostedGateway(room)
+            ? 'gateway'
+            : 'desktop',
+      continuityIssue: typeof room.continuityIssue === 'string' ? room.continuityIssue : null,
+      image: typeof room.image === 'string' && room.image ? room.image : null,
+      syncRevision: Math.max(0, Number(room.syncRevision || 0)),
+      epoch: 0,
+      running: false
+    }
+  }
+
+  return rooms
 }
 
 function persistGroupChatRooms(all = $groupChats.get()) {
@@ -1219,6 +1522,787 @@ async function groupChatSyncRequest(job, method, params) {
     throw new Error('Group chat gateway changed before sync')
   }
   return host.request(method, params)
+}
+
+async function hostedDefaultRoutes() {
+  if (typeof host.profileRoutes !== 'function') {
+    return []
+  }
+  const routes = await host.profileRoutes()
+  const byConnection = new Map()
+
+  for (const route of Array.isArray(routes) ? routes : []) {
+    const profile = String(route?.targetProfile || route?.profile || '')
+    const connectionId = String(route?.connectionId || '')
+
+    if (!connectionId || profile !== 'default' || byConnection.has(connectionId)) {
+      continue
+    }
+    byConnection.set(connectionId, route)
+  }
+
+  return [...byConnection.values()]
+}
+
+async function requestHostedConnection(route, method, params = {}) {
+  if (!route?.connectionId || typeof host.requestProfile !== 'function') {
+    throw new Error('Hermes gateway is unavailable')
+  }
+  return withHostedRoomProbeTimeout(
+    host.requestProfile(route, method, params),
+    8000
+  )
+}
+
+const hostedCleanupOwnerId =
+  globalThis.crypto?.randomUUID?.() || `desktop-${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+function normalizeHostedRoomCleanup(value) {
+  const operations = []
+
+  for (const raw of Array.isArray(value?.operations) ? value.operations : []) {
+    const operationId = String(raw?.operationId || '')
+    const setupId = String(raw?.setupId || '')
+    const kind = String(raw?.kind || '')
+    const connectionId = String(raw?.connectionId || '')
+
+    if (
+      !operationId ||
+      !setupId ||
+      !connectionId ||
+      !['home-disband', 'peer-revoke'].includes(kind)
+    ) {
+      continue
+    }
+    if (kind === 'home-disband' && !String(raw?.roomId || '')) continue
+    if (kind === 'peer-revoke' && (!String(raw?.grant || '') || !String(raw?.profile || ''))) continue
+    operations.push({
+      operationId,
+      setupId,
+      kind,
+      connectionId,
+      ownerId: String(raw?.ownerId || ''),
+      roomId: kind === 'home-disband' ? String(raw.roomId) : null,
+      cancelId: kind === 'home-disband' ? String(raw.cancelId || `rollback-${raw.roomId}`) : null,
+      profile: kind === 'peer-revoke' ? String(raw.profile) : null,
+      grant: kind === 'peer-revoke' ? String(raw.grant) : null
+    })
+  }
+
+  return { version: 1, operations: operations.slice(-HOSTED_ROOM_CLEANUP_LIMIT) }
+}
+
+async function persistHostedRoomCleanup(next = $hostedRoomCleanup.get()) {
+  if (typeof pluginCtx?.storage?.set !== 'function') {
+    throw new Error('Room setup cannot be secured because Desktop storage is unavailable.')
+  }
+  await pluginCtx.storage.set(HOSTED_ROOM_CLEANUP_KEY, next)
+}
+
+async function replaceHostedRoomCleanup(next) {
+  const previous = $hostedRoomCleanup.get()
+  $hostedRoomCleanup.set(next)
+  try {
+    await persistHostedRoomCleanup(next)
+  } catch (error) {
+    $hostedRoomCleanup.set(previous)
+    throw error
+  }
+}
+
+async function addHostedRoomCleanup(operation) {
+  const current = normalizeHostedRoomCleanup($hostedRoomCleanup.get())
+  const next = normalizeHostedRoomCleanup({
+    version: 1,
+    operations: [
+      ...current.operations.filter(entry => entry.operationId !== operation.operationId),
+      { ...operation, ownerId: hostedCleanupOwnerId }
+    ]
+  })
+  if (next.operations.length >= HOSTED_ROOM_CLEANUP_LIMIT && current.operations.length >= HOSTED_ROOM_CLEANUP_LIMIT) {
+    throw new Error('Room cleanup is already pending. Reconnect the affected gateways before creating another room.')
+  }
+  await replaceHostedRoomCleanup(next)
+}
+
+async function releaseHostedRoomCleanup(setupId) {
+  const current = normalizeHostedRoomCleanup($hostedRoomCleanup.get())
+  await replaceHostedRoomCleanup({
+    version: 1,
+    operations: current.operations.filter(operation => operation.setupId !== setupId)
+  })
+}
+
+async function armHostedRoomCleanup(setupId) {
+  const current = normalizeHostedRoomCleanup($hostedRoomCleanup.get())
+  await replaceHostedRoomCleanup({
+    version: 1,
+    operations: current.operations.map(operation =>
+      operation.setupId === setupId ? { ...operation, ownerId: '' } : operation
+    )
+  })
+}
+
+async function hostedRouteForReference(connectionId, profile = 'default') {
+  if (typeof host.profileRoutes !== 'function') return null
+  const routes = await host.profileRoutes()
+  return (Array.isArray(routes) ? routes : []).find(route => {
+    const routeProfile = String(route?.targetProfile || route?.profile || '')
+    return String(route?.connectionId || '') === connectionId && routeProfile === profile
+  }) || null
+}
+
+function hostedCleanupAlreadySettled(error) {
+  const code = Number(error?.code ?? error?.error?.code)
+  const message = String(error?.message || error?.error?.message || '')
+  return code === 4007 || /not found|already (?:disbanded|revoked)|unknown room|unknown grant/i.test(message)
+}
+
+async function dispatchHostedRoomCleanup() {
+  if (hostedCleanupDispatching || hostedRoomSyncDisposed) return
+  hostedCleanupDispatching = true
+  try {
+    for (const operation of normalizeHostedRoomCleanup($hostedRoomCleanup.get()).operations) {
+      // A setup owned by this renderer is still in its commit window. A new
+      // renderer has a different owner id and immediately recovers leftovers.
+      if (operation.ownerId === hostedCleanupOwnerId) continue
+      const profile = operation.kind === 'peer-revoke' ? operation.profile : 'default'
+      const route = await hostedRouteForReference(operation.connectionId, profile)
+      if (!route) continue
+      try {
+        if (operation.kind === 'home-disband') {
+          await requestHostedConnection(route, 'groups.disband', {
+            room_id: operation.roomId,
+            cancel_id: operation.cancelId
+          })
+        } else {
+          await requestHostedConnection(route, 'groups.peer.revoke', {
+            grant: operation.grant,
+            profile: operation.profile
+          })
+        }
+      } catch (error) {
+        if (!hostedCleanupAlreadySettled(error)) continue
+      }
+      const latest = normalizeHostedRoomCleanup($hostedRoomCleanup.get())
+      await replaceHostedRoomCleanup({
+        version: 1,
+        operations: latest.operations.filter(entry => entry.operationId !== operation.operationId)
+      })
+    }
+  } finally {
+    hostedCleanupDispatching = false
+  }
+}
+
+async function withHostedRoomProbeTimeout(task, timeoutMs = 3000) {
+  let timer = null
+
+  try {
+    return await Promise.race([
+      task,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Gateway check timed out')), timeoutMs)
+      })
+    ])
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
+function hostedMemberDescriptors(room, connectionId, connectionLabel, sources = [], capabilities = {}) {
+  const sourceRows = Array.isArray(sources) ? sources : []
+  const byConnection = new Map(sourceRows.map(source => [String(source?.connectionId || ''), source]))
+  const byInstall = new Map(
+    sourceRows.filter(source => source?.installId).map(source => [String(source.installId), source])
+  )
+
+  // Registered gateway rows do not own installation ids. Those ids are part
+  // of the authenticated RoomLink catalog, so join the two maps by the local
+  // connection id before resolving peer descriptors. Without this bridge a
+  // live peer is mirrored as both its real roster row and an unavailable ghost.
+  for (const [sourceConnectionId, capability] of Object.entries(capabilities || {})) {
+    const installId = capability?.roomLink?.catalog?.installationId
+    const source = byConnection.get(String(sourceConnectionId || ''))
+
+    if (installId && source) {
+      byInstall.set(String(installId), source)
+    }
+  }
+  return (Array.isArray(room?.members) ? room.members : []).map(member => {
+    const target = member?.target
+    const peer = target?.kind === 'peer'
+    const owner = peer ? byInstall.get(String(target.installation_id || '')) : null
+    const targetConnectionId = peer ? String(owner?.connectionId || '') : connectionId
+    const targetConnectionLabel = peer
+      ? String(owner?.label || owner?.connectionLabel || 'Unavailable gateway')
+      : connectionLabel
+    return {
+      memberId: String(member?.member_id || ''),
+      name: String(target?.profile || member?.profile || member?.member_id || 'default'),
+      handle: String(member?.handle || member?.profile || 'hermes'),
+      title: String(member?.display_name || ''),
+      connectionId: targetConnectionId,
+      connectionLabel: targetConnectionLabel,
+      remoteSource: true,
+      sourceScoped: Boolean(targetConnectionId),
+      sourceMissing: peer && !targetConnectionId,
+      sourceReachable: Boolean(targetConnectionId),
+      targetProfile: String(target?.profile || member?.profile || 'default')
+    }
+  })
+}
+
+function markHostedConnectionUnavailable(connectionId, { unsupported = false } = {}) {
+  for (const [name, room] of Object.entries($groupChats.get())) {
+    if (String(room?.hostedConnectionId || '') !== connectionId) continue
+    updateGroupChat(name, current => ({
+      ...current,
+      hostedStatus: {
+        state: unsupported ? 'unsupported' : 'offline',
+        label: unsupported ? 'Gateway update needed' : 'Gateway unavailable'
+      },
+      continuityIssue: unsupported
+        ? 'Update this gateway to continue background room work.'
+        : 'Reconnect this gateway to see new room activity.'
+    }), { sync: false })
+  }
+}
+
+function hostedRoomDriverDisplayStatus(driverStatus, fallback) {
+  const counts = driverStatus?.counts || {}
+  const unavailableRoute = Array.isArray(driverStatus?.peer_routes)
+    && driverStatus.peer_routes.some(route => route?.status === 'unavailable')
+
+  if (counts.stopping) return { state: 'stopping', label: 'Stopping…' }
+  if (driverStatus?.blocked) return { state: 'blocked', label: 'Needs attention' }
+  if (Number(counts.queued || 0) > 0 && unavailableRoute) {
+    return { state: 'queued', label: 'Queued until the gateway reconnects' }
+  }
+  if (driverStatus?.working) return { state: 'working', label: 'Working' }
+  return fallback
+}
+
+async function refreshHostedRooms() {
+  if (hostedRoomSyncDisposed || hostedRoomSyncRunning) {
+    return
+  }
+  hostedRoomSyncRunning = true
+
+  try {
+    const client = await import('./hosted-room-client.js')
+    const routes = await hostedDefaultRoutes()
+    const sources = new Map(
+      ($lastSources.get() || []).map(source => [String(source?.connectionId || ''), source])
+    )
+    const capabilities = { ...$hostedRoomCapabilities.get() }
+
+    for (const route of routes) {
+      if (hostedRoomSyncDisposed) return
+      const connectionId = String(route.connectionId)
+      let capability
+
+      if (Date.now() < Number(hostedCapabilityRetryAt.get(connectionId) || 0)) {
+        continue
+      }
+
+      try {
+        const result = await requestHostedConnection(route, 'groups.capabilities', {})
+        if (hostedRoomSyncDisposed) return
+        capability = client.classifyHostedRoomCapability(result, { connectionId })
+      } catch (error) {
+        capability = client.classifyHostedRoomCapability({ ok: false, error }, { connectionId })
+      }
+
+      capabilities[connectionId] = capability
+      if (
+        capability.kind !== 'driver-capable' ||
+        capability.persistentProcess !== true ||
+        !capability.authorityId
+      ) {
+        if (capability.kind === 'unsupported') {
+          hostedCapabilityRetryAt.set(
+            connectionId,
+            Date.now() + HOSTED_ROOM_UNSUPPORTED_REPROBE_MS
+          )
+        }
+        markHostedConnectionUnavailable(connectionId, {
+          unsupported: capability.kind === 'unsupported'
+        })
+        continue
+      }
+      hostedCapabilityRetryAt.delete(connectionId)
+
+      hostedAuthorityRoutes.set(capability.authorityId, route)
+      const source = sources.get(connectionId)
+      const label = source?.label || source?.connectionLabel || connectionId
+      let listed
+      try {
+        listed = await requestHostedConnection(route, 'groups.list', { include_disbanded: true })
+      } catch {
+        markHostedConnectionUnavailable(connectionId)
+        continue
+      }
+      if (hostedRoomSyncDisposed) return
+      if (!Array.isArray(listed?.rooms)) {
+        markHostedConnectionUnavailable(connectionId)
+        continue
+      }
+      const listedRooms = listed.rooms
+      const listedRoomIds = new Set(
+        listedRooms
+          .filter(room => room?.disbanded_at == null)
+          .map(room => String(room?.room_id || ''))
+          .filter(Boolean)
+      )
+      const disbandedRoomIds = new Set(
+        listedRooms
+          .filter(room => room?.disbanded_at != null)
+          .map(room => String(room?.room_id || ''))
+          .filter(Boolean)
+      )
+
+      for (const listedRoom of listedRooms.filter(room => room?.disbanded_at == null)) {
+        const roomId = String(listedRoom?.room_id || '')
+        const roomName = String(listedRoom?.name || '').trim()
+
+        if (!roomId || !roomName) continue
+        let serverState
+        try {
+          serverState = await requestHostedConnection(route, 'groups.state', { room_id: roomId })
+        } catch {
+          markHostedConnectionUnavailable(connectionId)
+          continue
+        }
+        if (hostedRoomSyncDisposed) return
+        const roomState = serverState?.room || listedRoom
+        const existingEntry = Object.entries($groupChats.get()).find(
+          ([, room]) => String(room?.roomId || '') === roomId
+        )
+        let existingName = existingEntry?.[0] || roomName
+        let existing = existingEntry?.[1] || {}
+        if (existingEntry && existingName !== roomName) {
+          const occupant = $groupChats.get()[roomName]
+          const collision = occupant && String(occupant?.roomId || '') !== roomId
+          const taken = new Set(liveGroupChatNames())
+          taken.delete(existingName)
+          const localTarget = collision
+            ? uniqueGroupChatName(`${roomName} (${label})`.slice(0, 64), taken)
+            : roomName
+          const renamed = await renameGroupChat(
+            existingName,
+            localTarget,
+            Array.isArray(existing.members) ? existing.members : [],
+            { hostedAlreadyRenamed: true }
+          )
+          if (renamed) {
+            existingName = renamed
+            existing = $groupChats.get()[renamed] || existing
+          }
+        }
+        const replay = await client.replayHostedRoomPages({
+          state: client.createHostedRoomReplayState({
+            roomId,
+            name: roomName,
+            members: roomState.members,
+            authorityId: roomState.authority_gateway_id,
+            authorityEpoch: roomState.authority_epoch,
+            connectionId,
+            cursor: Number(existing.hostedSeq || 0),
+            messages: existing.log || []
+          }),
+          fetchPage: ({ sinceSeq, limit }) =>
+            requestHostedConnection(route, 'groups.log', {
+              room_id: roomId,
+              since_seq: sinceSeq,
+              limit
+            })
+        })
+        if (hostedRoomSyncDisposed) return
+        const replayState = replay.state
+        const driverStatus = serverState?.driver_status || {}
+        const friendly = client.deriveFriendlyHostedRoomStatus(replayState)
+        const hostedStatus = hostedRoomDriverDisplayStatus(
+          driverStatus,
+          { state: friendly.kind, label: friendly.text }
+        )
+        const distributed = Array.isArray(roomState.members) && roomState.members.some(
+          member => member?.target?.kind === 'peer'
+        )
+
+        updateGroupChat(existingName, room => {
+          const authoritative = applyHostedRoomAuthority(room, roomState)
+
+          return {
+            ...authoritative,
+            roomId,
+            members: hostedMemberDescriptors(
+              roomState,
+              connectionId,
+              label,
+              [...sources.values()],
+              capabilities
+            ),
+            log: mergeGroupChatSyncEntries(room.log || [], replayState.messages || []).map(
+              entry => (groupChatSyncSequence(entry) !== null ? { ...entry, pending: false } : entry)
+            ),
+            hostedConnectionId: connectionId,
+            hostedSeq: replayState.cursor,
+            continuityMode: distributed ? 'distributed' : 'gateway',
+            continuityIssue: null,
+            hostedStatus,
+            hostedPendingActions: Array.isArray(driverStatus.pending_actions)
+              ? driverStatus.pending_actions
+              : [],
+            running: Boolean(driverStatus.working)
+          }
+        }, { sync: false })
+      }
+      for (const [name, room] of Object.entries($groupChats.get())) {
+        if (
+          hostedRoomSyncDisposed ||
+          String(room?.hostedConnectionId || '') !== connectionId ||
+          !room?.roomId ||
+          listedRoomIds.has(String(room.roomId)) ||
+          !disbandedRoomIds.has(String(room.roomId))
+        ) {
+          continue
+        }
+        await disbandGroupChat(
+          name,
+          Array.isArray(room.members) ? room.members : [],
+          { hostedAlreadyDisbanded: true }
+        )
+      }
+    }
+
+    if (!hostedRoomSyncDisposed) {
+      $hostedRoomCapabilities.set(capabilities)
+    }
+  } finally {
+    hostedRoomSyncRunning = false
+  }
+}
+
+function scheduleHostedRoomSync(delay = HOSTED_ROOM_SYNC_INTERVAL_MS) {
+  if (hostedRoomSyncDisposed || typeof window === 'undefined') return
+  if (hostedRoomSyncTimer) window.clearTimeout(hostedRoomSyncTimer)
+  hostedRoomSyncTimer = window.setTimeout(async () => {
+    hostedRoomSyncTimer = null
+    await refreshHostedRooms().catch(() => undefined)
+    await dispatchHostedRoomOutbox().catch(() => undefined)
+    await dispatchHostedRoomCleanup().catch(() => undefined)
+    scheduleHostedRoomSync()
+  }, delay)
+  // Node-based plugin harnesses expose Timeout.unref(); the browser returns
+  // a numeric id. Avoid keeping CI/hot-reload processes alive after every
+  // test has finished without changing renderer scheduling.
+  hostedRoomSyncTimer?.unref?.()
+}
+
+async function startHostedRoomSync(storage) {
+  hostedRoomSyncDisposed = false
+  const client = await import('./hosted-room-client.js')
+  let persisted = null
+
+  try {
+    persisted = await storage?.get?.(HOSTED_ROOM_OUTBOX_KEY)
+  } catch {
+    /* an empty outbox is the safe fallback */
+  }
+  try {
+    $hostedRoomOutbox.set(client.createHostedRoomOutbox(persisted))
+  } catch {
+    $hostedRoomOutbox.set(client.createHostedRoomOutbox())
+  }
+  try {
+    $hostedRoomCleanup.set(normalizeHostedRoomCleanup(await storage?.get?.(HOSTED_ROOM_CLEANUP_KEY)))
+  } catch {
+    // Preserve an in-memory empty queue but do not advertise that cleanup was
+    // completed; a later successful storage read will retry on app restart.
+    $hostedRoomCleanup.set({ version: 1, operations: [] })
+  }
+  await dispatchHostedRoomCleanup().catch(() => undefined)
+  await refreshHostedRooms().catch(() => undefined)
+  await dispatchHostedRoomOutbox().catch(() => undefined)
+  scheduleHostedRoomSync()
+}
+
+function stopHostedRoomSync() {
+  hostedRoomSyncDisposed = true
+  if (hostedRoomSyncTimer && typeof window !== 'undefined') {
+    window.clearTimeout(hostedRoomSyncTimer)
+  }
+  hostedRoomSyncTimer = null
+  hostedCapabilityRetryAt.clear()
+  hostedAuthorityRoutes.clear()
+}
+
+async function hostedRouteForRoom(room) {
+  const cachedId = String(room?.hostedConnectionId || '')
+  if (cachedId) {
+    const route = (await hostedDefaultRoutes()).find(candidate => String(candidate?.connectionId || '') === cachedId)
+    if (route) return route
+  }
+  return hostedAuthorityRoutes.get(groupChatHostedGateway(room)) || null
+}
+
+async function persistHostedRoomOutbox() {
+  if (typeof pluginCtx?.storage?.set !== 'function') {
+    throw new Error('Room work cannot be queued safely because Desktop storage is unavailable.')
+  }
+  await pluginCtx.storage.set(HOSTED_ROOM_OUTBOX_KEY, $hostedRoomOutbox.get())
+}
+
+let hostedOutboxDispatching = false
+
+function transitionHostedRoomOutbox(client, action) {
+  const next = client.reduceHostedRoomOutbox($hostedRoomOutbox.get(), action)
+  $hostedRoomOutbox.set(next)
+  return next
+}
+
+async function dispatchHostedRoomOutbox() {
+  if (hostedOutboxDispatching || hostedRoomSyncDisposed) return
+  hostedOutboxDispatching = true
+
+  try {
+    const client = await import('./hosted-room-client.js')
+    const pending = $hostedRoomOutbox.get().commands.filter(
+      entry => entry.status === 'pending'
+    )
+
+    for (const command of pending) {
+      const routes = await hostedDefaultRoutes()
+      const route = routes.find(candidate => String(candidate?.connectionId || '') === command.connectionId)
+
+      if (!route) continue
+      transitionHostedRoomOutbox(client, {
+        type: 'dispatch',
+        commandId: command.commandId
+      })
+      await persistHostedRoomOutbox()
+
+      const method = { send: 'groups.send', stop: 'groups.stop' }[command.kind]
+      const params =
+        command.kind === 'send'
+          ? { room_id: command.roomId, event_id: command.commandId, payload: command.payload }
+          : { room_id: command.roomId, cancel_id: command.commandId }
+
+      try {
+        await requestHostedConnection(route, method, params)
+        transitionHostedRoomOutbox(client, {
+          type: 'acknowledge',
+          commandId: command.commandId
+        })
+        await persistHostedRoomOutbox()
+        scheduleHostedRoomSync(0)
+      } catch (error) {
+        const code = Number(error?.code ?? error?.error?.code)
+        const message = String(error?.message || error?.error?.message || '')
+        const terminal =
+          code === -32601 ||
+          (Number.isFinite(code) && code >= 4000 && code < 5000) ||
+          /invalid.room.grant|authorization|method not found|unsupported/i.test(message)
+        transitionHostedRoomOutbox(client, {
+          type: terminal ? 'terminal-failure' : 'transient-failure',
+          commandId: command.commandId,
+          failureCode: terminal ? String(code || 'command-rejected') : null
+        })
+        await persistHostedRoomOutbox()
+        if (terminal) {
+          const roomEntry = Object.entries($groupChats.get()).find(
+            ([, room]) => String(room?.roomId || '') === command.roomId
+          )
+          if (roomEntry) {
+            updateGroupChat(roomEntry[0], room => ({
+              ...room,
+              running: false,
+              hostedStatus: { state: 'failed', label: 'Needs attention' },
+              continuityIssue: 'The gateway rejected this action. Review the room setup and try again.',
+              log: (room.log || []).map(entry =>
+                groupChatSyncEventId(entry) === command.commandId
+                  ? { ...entry, pending: false, failed: true }
+                  : entry
+              )
+            }), { sync: false })
+          }
+          transitionHostedRoomOutbox(client, {
+            type: 'acknowledge',
+            commandId: command.commandId
+          })
+          await persistHostedRoomOutbox()
+        }
+      }
+    }
+  } finally {
+    hostedOutboxDispatching = false
+  }
+}
+
+async function enqueueHostedRoomCommand(command) {
+  const client = await import('./hosted-room-client.js')
+  transitionHostedRoomOutbox(client, {
+    type: 'enqueue',
+    command
+  })
+  await persistHostedRoomOutbox()
+  await dispatchHostedRoomOutbox()
+  return !$hostedRoomOutbox.get().commands.some(
+    entry => entry.commandId === command.commandId
+  )
+}
+
+function hostedAttachmentRef(eventId, index, memberId) {
+  const seed = `${eventId}-${index}-${memberId}`
+    .replace(/[^A-Za-z0-9._:-]/g, '-')
+    .slice(0, 220)
+  return `staged:${seed || `attachment-${index}`}`
+}
+
+function hostedAttachmentMime(attachment) {
+  if (attachment?.mime) return String(attachment.mime)
+  const match = /^data:([^;,]+)/i.exec(String(attachment?.data || ''))
+  return match?.[1] || (
+    attachment?.kind === 'pdf'
+      ? 'application/pdf'
+      : attachment?.kind === 'image'
+        ? 'image/png'
+        : 'application/octet-stream'
+  )
+}
+
+async function stageSameGatewayHostedAttachments(group, members, eventId, attachments) {
+  const picked = (Array.isArray(attachments) ? attachments : []).slice(0, 8)
+  if (!picked.length) return []
+  const manifests = picked.map(attachment => ({
+    kind: attachment.kind,
+    name: attachment.name || 'attachment',
+    size: Math.max(0, Number(attachment.size || 0)),
+    mime: hostedAttachmentMime(attachment),
+    refs: {}
+  }))
+
+  for (const member of members) {
+    const { runtime } = await ensureGroupChatSession(group, member)
+    if (!runtime) {
+      throw new Error(`${displayName(member, botRosterMeta(member, $botMeta.get()))} is unavailable.`)
+    }
+    const memberId = member.memberId || (member.name === 'default' ? 'default' : member.name)
+    for (let index = 0; index < picked.length; index++) {
+      const attachment = picked[index]
+      if (attachment.kind === 'pdf') {
+        await requestForBot(member, 'pdf.attach', {
+          session_id: runtime,
+          content_base64: attachment.data,
+          filename: attachment.name || 'attachment.pdf'
+        })
+      } else if (attachment.kind === 'file') {
+        await requestForBot(member, 'file.attach', {
+          session_id: runtime,
+          data_url: attachment.data,
+          name: attachment.name || 'attachment'
+        })
+      } else {
+        await requestForBot(member, 'image.attach_bytes', {
+          session_id: runtime,
+          content_base64: attachment.data,
+          filename: attachment.name || 'attachment.png'
+        })
+      }
+      manifests[index].refs[memberId] = hostedAttachmentRef(eventId, index, memberId)
+    }
+  }
+  return manifests
+}
+
+async function sendHostedGroupChat(group, members, sent, thread, attachments) {
+  const room = $groupChats.get()[group]
+  const connectionId = String(room?.hostedConnectionId || '')
+  if (!connectionId) {
+    throw new Error('This group is offline. Try again when its gateway reconnects.')
+  }
+  const manifests = room?.continuityMode === 'distributed'
+    ? []
+    : await stageSameGatewayHostedAttachments(group, members, sent.id, attachments)
+  return enqueueHostedRoomCommand({
+    commandId: sent.id,
+    kind: 'send',
+    roomId: room.roomId,
+    authorityId: groupChatHostedGateway(room),
+    connectionId,
+    payload: {
+      text: sent.text || (manifests.length ? 'Shared an attachment.' : ''),
+      thread_id: thread,
+      ...(manifests.length ? { attachments: manifests } : {})
+    }
+  })
+}
+
+async function stopHostedGroupChat(group) {
+  const room = $groupChats.get()[group]
+  const connectionId = String(room?.hostedConnectionId || '')
+  if (!connectionId || !room?.roomId) {
+    throw new Error('This group is offline. Try again when its gateway reconnects.')
+  }
+  const commandId = `stop-${groupChatEntryId()}`
+  updateGroupChat(group, current => ({
+    ...current,
+    hostedStatus: { state: 'stopping', label: 'Stopping…' },
+    running: true
+  }), { sync: false })
+  const acknowledged = await enqueueHostedRoomCommand({
+    commandId,
+    kind: 'stop',
+    roomId: room.roomId,
+    authorityId: groupChatHostedGateway(room),
+    connectionId,
+    payload: {}
+  })
+  if (!acknowledged) {
+    throw new Error('Stop is pending until the gateway reconnects.')
+  }
+  scheduleHostedRoomSync(0)
+}
+
+async function retryHostedGroupChat(group, taskId) {
+  const room = $groupChats.get()[group]
+  const route = await hostedRouteForRoom(room)
+  if (!route || !room?.roomId || !taskId) {
+    throw new Error('This group is offline. Try again when its gateway reconnects.')
+  }
+  await requestHostedConnection(route, 'groups.retry', {
+    room_id: room.roomId,
+    task_id: taskId
+  })
+  scheduleHostedRoomSync(0)
+}
+
+async function approveHostedGroupChat(group, action, choice) {
+  const room = $groupChats.get()[group]
+  const route = await hostedRouteForRoom(room)
+  if (!route || !room?.roomId) {
+    throw new Error('This group is offline. Try again when its gateway reconnects.')
+  }
+  await requestHostedConnection(route, 'groups.approve', {
+    room_id: room.roomId,
+    member_id: action.member_id,
+    task_id: action.task_id,
+    execution_generation: action.execution_generation,
+    request_id: action.request_id,
+    choice
+  })
+  updateGroupChat(group, current => ({
+    ...current,
+    hostedPendingActions: (current.hostedPendingActions || []).filter(candidate =>
+      candidate?.kind !== 'approval' ||
+      candidate?.member_id !== action.member_id ||
+      candidate?.task_id !== action.task_id ||
+      Number(candidate?.execution_generation || 0) !== Number(action.execution_generation || 0) ||
+      candidate?.request_id !== action.request_id
+    )
+  }), { sync: false })
+  scheduleHostedRoomSync(0)
 }
 
 async function groupChatRemoteSnapshot(job) {
@@ -4052,7 +5136,11 @@ async function filesToGroupAttachments(files) {
     picked.push({
       name: file.name || (kind === 'image' ? 'pasted image' : 'attachment'),
       data: kind === 'image' ? await normalizeGroupAttachment(data) : data,
-      kind
+      kind,
+      size: Number(file.size || 0),
+      mime:
+        file.type ||
+        (kind === 'image' ? 'image/png' : kind === 'pdf' ? 'application/pdf' : 'application/octet-stream')
     })
   }
 
@@ -7018,6 +8106,20 @@ function updateGroupChat(group, mutate, { sync = true } = {}) {
         members: Array.isArray(room.members) ? room.members : [],
         // Immutable room identity: the member-session title for new rooms.
         roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
+        hosted: groupChatHostedGateway(room) || null,
+        hostedEpoch: groupChatHostedEpoch(room) || null,
+        hostedConnectionId:
+          typeof room.hostedConnectionId === 'string' && room.hostedConnectionId
+            ? room.hostedConnectionId
+            : null,
+        hostedSeq: Math.max(0, Number(room.hostedSeq || 0)),
+        continuityMode:
+          ['desktop', 'gateway', 'distributed'].includes(room.continuityMode)
+            ? room.continuityMode
+            : groupChatHostedGateway(room)
+              ? 'gateway'
+              : 'desktop',
+        continuityIssue: typeof room.continuityIssue === 'string' ? room.continuityIssue : null,
         // Room picture (small data URL, same normalization as bot avatars).
         image: room.image || null,
         syncRevision: Math.max(0, Number(room.syncRevision || 0))
@@ -7040,12 +8142,26 @@ function updateGroupChat(group, mutate, { sync = true } = {}) {
  *  room log from the atom + plugin storage, and close the room view if it's
  *  open. Other group memberships and the members' per-group gateway sessions
  *  ("Group: <roomId>", or legacy "Group: <name>") are intentionally KEPT. */
-async function disbandGroupChat(group, members) {
+async function disbandGroupChat(
+  group,
+  members,
+  { hostedAlreadyDisbanded = false } = {}
+) {
   // Invalidate any in-flight round-robin FIRST: bump the epoch so a running
   // drive bails at its next member boundary instead of appending to a room
   // the user just discarded.
   const all = { ...$groupChats.get() }
   const prior = all[group] || {}
+  if (groupChatHostedGateway(prior) && !hostedAlreadyDisbanded) {
+    const route = await hostedRouteForRoom(prior)
+    if (!route || !prior.roomId) {
+      throw new Error('This group is offline. Reconnect its gateway before deleting it.')
+    }
+    await requestHostedConnection(route, 'groups.disband', {
+      room_id: prior.roomId,
+      cancel_id: `disband-${groupChatEntryId()}`
+    })
+  }
   const metaBefore = $botMeta.get()
   const cleanup = groupDisbandMetadataPlan(group, members, prior, $lastRoster.get(), metaBefore)
   let metadataPersistence = Promise.resolve()
@@ -7106,6 +8222,8 @@ async function disbandGroupChat(group, members) {
           sessionOwners: room.sessionOwners || {},
           members: Array.isArray(room.members) ? room.members : [],
           roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
+          hosted: groupChatHostedGateway(room) || null,
+          hostedEpoch: groupChatHostedEpoch(room) || null,
           image: room.image || null,
           syncRevision: Math.max(0, Number(room.syncRevision || 0))
         }
@@ -7154,7 +8272,12 @@ function setGroupChatImage(group, image) {
  *  rename, so even a member whose sid is later lost falls back to the same
  *  "Group: <roomId>" title lookup instead of a fresh "Group: <new name>".
  *  Returns the new name, or null when the target name is taken. */
-async function renameGroupChat(oldName, newName, members) {
+async function renameGroupChat(
+  oldName,
+  newName,
+  members,
+  { hostedAlreadyRenamed = false } = {}
+) {
   const next = String(newName || '').trim().slice(0, 64)
 
   if (!next || next === oldName) {
@@ -7177,6 +8300,19 @@ async function renameGroupChat(oldName, newName, members) {
   if (taken.has(next)) {
     host.notify({ kind: 'error', message: `A group named “${next}” already exists.` })
     return null
+  }
+
+  const currentRoom = $groupChats.get()[oldName]
+  if (groupChatHostedGateway(currentRoom) && !hostedAlreadyRenamed) {
+    const route = await hostedRouteForRoom(currentRoom)
+    if (!route || !currentRoom?.roomId) {
+      throw new Error('This group is offline. Reconnect its gateway before renaming it.')
+    }
+    await requestHostedConnection(route, 'groups.rename', {
+      room_id: currentRoom.roomId,
+      event_id: `rename-${groupChatEntryId()}`,
+      name: next
+    })
   }
 
   // Move the room record wholesale — log, watermarks, sessions, members,
@@ -7270,7 +8406,21 @@ function normalizeGroupChatText(text) {
   return trimmed === GROUP_EMPTY_SENTINEL ? GROUP_EMPTY_FRIENDLY : trimmed
 }
 
-function appendGroupChatEntry(group, from, text, thread, images) {
+function appendGroupChatEntry(
+  group,
+  from,
+  text,
+  thread,
+  images,
+  { hostedMirror = false, pending = false, sync = true } = {}
+) {
+  // Once a gateway owns the room, its monotonic log is authoritative. Late
+  // renderer harvest/clarify callbacks from the pre-hosted epoch must not
+  // mutate the read mirror after ownership moves.
+  if (groupChatHostedGateway($groupChats.get()[group]) && !hostedMirror) {
+    return null
+  }
+
   const entry = {
     id: groupChatEntryId(),
     at: Date.now(),
@@ -7278,6 +8428,7 @@ function appendGroupChatEntry(group, from, text, thread, images) {
     text: normalizeGroupChatText(text),
     thread: thread || 'legacy'
   }
+  if (pending) entry.pending = true
 
   if (Array.isArray(images) && images.length) {
     // [{ name, data }] — data URLs. Persisted with the room log so reloads
@@ -7299,7 +8450,7 @@ function appendGroupChatEntry(group, from, text, thread, images) {
   updateGroupChat(group, room => {
     room.log.push(entry)
     return room
-  })
+  }, { sync })
 
   // Needs-you: a member addressing @user badges the group header.
   if (from.kind === 'member' && /@user\b/i.test(entry.text)) {
@@ -8553,9 +9704,63 @@ async function harvestStrandedUntilSettled(group, members, thread) {
 function sendToGroupChat(group, members, text, thread, images) {
   const trimmed = String(text || '').trim()
   const attached = Array.isArray(images) ? images.filter(img => img && img.data) : []
+  const room = $groupChats.get()[group]
+  const hosted = groupChatHostedGateway(room)
+  const distributedHosted = Boolean(hosted && room?.continuityMode === 'distributed')
 
   if ((!trimmed && !attached.length) || !members.length) {
     return null
+  }
+
+  if (hosted) {
+    if (distributedHosted && attached.length) {
+      host.notify?.({
+        kind: 'info',
+        message: 'Files are not available across gateways yet. The draft was kept.'
+      })
+      return null
+    }
+    const target = thread || mintGroupThreadId()
+    const sent = appendGroupChatEntry(
+      group,
+      { kind: 'user', name: 'You' },
+      trimmed,
+      target,
+      attached,
+      { hostedMirror: true, pending: true, sync: false }
+    )
+    if (!sent) return null
+    updateGroupChat(group, room => {
+      room.running = true
+      room.hostedStatus = { state: 'sending', label: 'Sending…' }
+      return room
+    })
+    recordGroupActivity(group, { kind: 'queued', member: 'You', thread: target })
+    void sendHostedGroupChat(group, members, sent, target, attached)
+      .then(acknowledged => {
+        updateGroupChat(group, room => ({
+          ...room,
+          running: true,
+          hostedStatus: acknowledged
+            ? { state: 'working', label: 'Working' }
+            : { state: 'queued', label: 'Queued until the gateway reconnects' },
+          continuityIssue: acknowledged
+            ? null
+            : 'Your message is saved and will send when the gateway reconnects.'
+        }), { sync: false })
+      })
+      .catch(() => {
+        updateGroupChat(group, room => {
+          room.running = false
+          room.hostedStatus = { state: 'failed', label: 'Needs attention' }
+          room.continuityIssue = 'Message not sent. Retry when the gateway reconnects.'
+          room.log = room.log.map(entry =>
+            entry.id === sent.id ? { ...entry, pending: false, failed: true } : entry
+          )
+          return room
+        }, { sync: false })
+      })
+    return target
   }
 
   const target = thread || mintGroupThreadId()
@@ -12446,9 +13651,33 @@ function GroupImageControls({ image, onImage, seedName, seedMembers }) {
  *  the room record. Both apply on Save so a cancelled dialog changes nothing. */
 function GroupChatSettingsDialog({ group, members, open, onClose, onRenamed }) {
   const rooms = useValue($groupChats)
-  const current = (rooms[group] || {}).image || null
+  const room = rooms[group] || {}
+  const current = room.image || null
   const [name, setName] = useState(group)
   const [image, setImage] = useState(current)
+  const continuityMode = ['distributed', 'gateway'].includes(room.continuityMode)
+    ? room.continuityMode
+    : groupChatHostedGateway(room)
+      ? 'gateway'
+      : 'desktop'
+  const coordinator = (members || []).find(
+    member => String(member?.connectionId || '') === String(room.hostedConnectionId || '')
+  )?.connectionLabel
+  const continuityCopy =
+    continuityMode === 'distributed'
+      ? {
+          title: 'Continues when Desktop is closed',
+          description: `Bots keep working together across gateways${coordinator ? `, coordinated by ${coordinator}` : ''}.`
+        }
+      : continuityMode === 'gateway'
+        ? {
+            title: 'Continues when Desktop is closed',
+            description: `Bots keep working on ${coordinator || 'their Hermes gateway'}.`
+          }
+        : {
+            title: 'Keep Desktop open while this room is working',
+            description: room.continuityIssue || 'This room currently uses Desktop to coordinate its bots.'
+          }
 
   useEffect(() => {
     if (open) {
@@ -12513,6 +13742,23 @@ function GroupChatSettingsDialog({ group, members, open, onClose, onRenamed }) {
             onChange: event => setName(event.target.value)
           })
         }),
+        jsxs('div', {
+          className: 'border-t border-(--ui-stroke-secondary) pt-3',
+          children: [
+            jsx('div', {
+              className: 'text-xs font-medium text-foreground',
+              children: 'Background work'
+            }),
+            jsx('div', {
+              className: 'mt-1 text-[0.6875rem] leading-relaxed text-(--ui-text-tertiary)',
+              children: continuityCopy.title
+            }),
+            jsx('div', {
+              className: 'mt-0.5 text-[0.6875rem] leading-relaxed text-(--ui-text-quaternary)',
+              children: continuityCopy.description
+            })
+          ]
+        }),
         jsxs(DialogFooter, {
           children: [
             jsx(Button, { variant: 'secondary', onClick: onClose, children: 'Cancel' }),
@@ -12534,6 +13780,16 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
   const [checked, setChecked] = useState({})
   const [name, setName] = useState('')
   const [image, setImage] = useState(null)
+  const [keepRunning, setKeepRunning] = useState(false)
+  const keepRunningPreference = useRef('auto')
+  const [hostCapabilities, setHostCapabilities] = useState({})
+  const [hostRoutes, setHostRoutes] = useState({})
+  const [hostPlan, setHostPlan] = useState(null)
+  const [hostPlanCopy, setHostPlanCopy] = useState(null)
+  const [hostProbePending, setHostProbePending] = useState(false)
+  const [createPending, setCreatePending] = useState(false)
+  const createGuard = useRef(false)
+  const [createError, setCreateError] = useState('')
 
   // Reset per open so a cancelled draft doesn't leak into the next one.
   useEffect(() => {
@@ -12542,6 +13798,16 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
       setChecked({})
       setName('')
       setImage(null)
+      setKeepRunning(false)
+      keepRunningPreference.current = 'auto'
+      setHostCapabilities({})
+      setHostRoutes({})
+      setHostPlan(null)
+      setHostPlanCopy(null)
+      setHostProbePending(false)
+      setCreatePending(false)
+      createGuard.current = false
+      setCreateError('')
     }
   }, [open])
 
@@ -12556,7 +13822,101 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
     : 'Group name'
   const canCreate = selected.length >= 2 && Boolean(name.trim() || selected.length)
 
-  const create = () => {
+  const selectedRouteKey = selected.map(botRosterKey).sort().join('|')
+
+  useEffect(() => {
+    let cancelled = false
+
+    if (!open || selected.length < 2) {
+      setHostCapabilities({})
+      setHostRoutes({})
+      setHostPlan(null)
+      setHostPlanCopy(null)
+      setKeepRunning(false)
+      return () => {
+        cancelled = true
+      }
+    }
+
+    setHostProbePending(true)
+    void import('./hosted-room-client.js')
+      .then(async client => {
+        if (cancelled) return
+        const activeConnectionId = String(host.state.connectionId?.get?.() || host.activeConnectionId?.() || 'local')
+        const routes = await hostedDefaultRoutes()
+        const byConnection = Object.fromEntries(
+          routes.map(route => [String(route.connectionId || ''), route]).filter(([connectionId]) => connectionId)
+        )
+        const selectedConnectionIds = [...new Set(selected.map(bot => String(botConnectionRoute(bot)?.connectionId || '')))]
+          .filter(Boolean)
+        const capabilities = {}
+
+        await withHostedRoomProbeTimeout(Promise.all(
+          selectedConnectionIds.map(async connectionId => {
+            const route = byConnection[connectionId]
+            if (!route) {
+              capabilities[connectionId] = client.classifyHostedRoomCapability(
+                { ok: false, error: new Error('Gateway route unavailable') },
+                { connectionId }
+              )
+              return
+            }
+            try {
+              const result = await requestHostedConnection(route, 'groups.capabilities', {})
+              capabilities[connectionId] = client.classifyHostedRoomCapability(result, { connectionId })
+            } catch (error) {
+              capabilities[connectionId] = client.classifyHostedRoomCapability({ ok: false, error }, { connectionId })
+            }
+          })
+        ))
+        if (cancelled) return
+        const plan = client.resolveAutonomousRoomPlan(selected, { activeConnectionId, capabilities })
+        const homeBot = selected.find(
+          bot => String(botConnectionRoute(bot)?.connectionId || '') === String(plan.homeConnectionId || '')
+        )
+        const unavailableBot = selected.find(
+          bot => String(botConnectionRoute(bot)?.connectionId || '') === String(plan.unavailableConnectionId || '')
+        )
+        const copy = client.describeAutonomousRoomPlan(plan, {
+          homeLabel: homeBot?.connectionLabel || 'a Hermes gateway',
+          unavailableLabel: unavailableBot?.connectionLabel || 'One gateway'
+        })
+        setHostCapabilities(capabilities)
+        setHostRoutes(byConnection)
+        setHostPlan(plan)
+        setHostPlanCopy(copy)
+        setKeepRunning(copy.defaultEnabled && keepRunningPreference.current !== 'off')
+      })
+      .catch(error => {
+        if (cancelled) return
+        setHostCapabilities({})
+        setHostRoutes({})
+        setHostPlan({ kind: 'unsupported', reason: 'probe-failed' })
+        setHostPlanCopy({
+          defaultEnabled: false,
+          level: 'desktop',
+          title: 'Keep Desktop open for this room',
+          description: 'The gateways could not be checked.'
+        })
+        setKeepRunning(false)
+      })
+      .finally(() => {
+        if (!cancelled) setHostProbePending(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+    // The key is stable across harmless roster object refreshes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedRouteKey])
+
+  const hostedEligible = hostPlan?.kind === 'single-gateway' || hostPlan?.kind === 'multi-gateway'
+
+  const create = async () => {
+    if (createGuard.current || createPending || hostProbePending) {
+      return
+    }
     const base = (name.trim() || placeholder).slice(0, 64)
 
     if (selected.length < 2 || !base) {
@@ -12582,35 +13942,194 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
     const groupName = uniqueGroupChatName(base, taken)
     const roomId = mintGroupRoomId()
 
-    for (const bot of selected) {
-      void saveBotMeta(bot, groupMembershipPatch(botRosterMeta(bot, allMeta), groupName, true))
-    }
-
     // Persist every machine identity, including today's active source. That
     // member becomes remote after a source switch and cannot rely on the new
     // gateway's name-keyed bot metadata to remain seated in this room.
     const roomMembers = durableGroupChatMembers(selected)
 
-    updateGroupChat(groupName, room => {
-      room.members = roomMembers
-      room.roomId = roomId
+    createGuard.current = true
+    setCreatePending(true)
+    setCreateError('')
+    let hostedRoom = null
+    let hostedClient = null
 
-      if (image) {
-        room.image = image
+    try {
+      if (keepRunning) {
+        hostedClient = await import('./hosted-room-client.js')
+        if (!hostedEligible) {
+          throw new Error('This gateway cannot keep group work running yet.')
+        }
+        const homeRoute = hostRoutes[hostPlan.homeConnectionId]
+        const homeCapability = hostCapabilities[hostPlan.homeConnectionId]
+
+        if (!homeRoute || !homeCapability?.authorityId) {
+          throw new Error('The room coordinator is unavailable.')
+        }
+
+        const hostedMembers = []
+        const peerRegistrations = []
+        try {
+          await addHostedRoomCleanup({
+            operationId: `${roomId}:home-disband`,
+            setupId: roomId,
+            kind: 'home-disband',
+            connectionId: String(hostPlan.homeConnectionId),
+            roomId,
+            cancelId: `rollback-${roomId}`
+          })
+          for (const [index, bot] of selected.entries()) {
+            const route = botConnectionRoute(bot)
+            const connectionId = String(route?.connectionId || '')
+            const profile = backendTargetProfile(route, bot.name)
+            const memberId = `member-${index + 1}-${String(profile || 'default')}`
+              .replace(/[^A-Za-z0-9._:-]/g, '-')
+              .slice(0, 128)
+            const descriptor = {
+              member_id: memberId,
+              profile,
+              handle: botMentionTag(bot),
+              ...(displayName(bot, botRosterMeta(bot, allMeta))
+                ? { display_name: displayName(bot, botRosterMeta(bot, allMeta)) }
+                : {})
+            }
+
+            if (connectionId === hostPlan.homeConnectionId) {
+              hostedMembers.push(descriptor)
+              continue
+            }
+
+            const invitation = await requestForBot(bot, 'groups.peer.invite', {
+              room_id: roomId,
+              home_install_id: homeCapability.authorityId,
+              authority_gateway_id: homeCapability.authorityId,
+              authority_epoch: 1,
+              member_id: memberId,
+              profile
+            })
+            const targetCapability = hostCapabilities[connectionId]
+            const targetUrl = targetCapability?.roomLink?.endpoint
+            const invitedProfile = String(invitation?.target_profile || profile || '')
+            const scopedTargetUrl = hostedClient.profileScopedRoomLinkEndpoint(
+              targetUrl,
+              invitation?.target_profile
+            )
+
+            if (invitation?.grant && invitedProfile) {
+              await addHostedRoomCleanup({
+                operationId: `${roomId}:peer-revoke:${memberId}`,
+                setupId: roomId,
+                kind: 'peer-revoke',
+                connectionId,
+                profile: invitedProfile,
+                grant: invitation.grant
+              })
+            }
+
+            if (!scopedTargetUrl || !invitation?.grant || !invitation?.catalog || !invitation?.target_profile) {
+              throw new Error('A gateway could not prepare this room.')
+            }
+
+            hostedMembers.push({
+              ...descriptor,
+              profile: invitation.target_profile,
+              target: {
+                kind: 'peer',
+                peer_id: invitation.catalog.installation_id,
+                installation_id: invitation.catalog.installation_id,
+                profile: invitation.target_profile,
+                capability_digest: invitation.catalog.catalog_digest
+              }
+            })
+            peerRegistrations.push({
+              bot,
+              room_id: roomId,
+              member_id: memberId,
+              target_url: scopedTargetUrl,
+              target_profile: invitation.target_profile,
+              grant: invitation.grant,
+              catalog: invitation.catalog
+            })
+          }
+
+          const created = await requestHostedConnection(homeRoute, 'groups.create', {
+            room_id: roomId,
+            name: groupName,
+            members: hostedMembers
+          })
+          hostedRoom = created?.room
+          if (!hostedRoom?.authority_gateway_id) {
+            throw new Error('The gateway did not create the group.')
+          }
+
+          for (const { bot: _bot, ...registration } of peerRegistrations) {
+            await requestHostedConnection(homeRoute, 'groups.peer.register', registration)
+          }
+          // The room becomes user-visible only after removing every rollback
+          // intent durably. If this commit cannot be persisted, fail creation
+          // and let the durable cleanup finish instead of exposing a room that
+          // a later restart could revoke underneath the user.
+          await releaseHostedRoomCleanup(roomId)
+        } catch (error) {
+          await armHostedRoomCleanup(roomId).catch(() => undefined)
+          await dispatchHostedRoomCleanup().catch(() => undefined)
+          hostedRoom = null
+          if (
+            normalizeHostedRoomCleanup($hostedRoomCleanup.get()).operations.some(
+              operation => operation.setupId === roomId
+            )
+          ) {
+            throw new Error('Some gateways could not finish cleanup. Check gateway connections before trying again.')
+          }
+          throw error
+        }
       }
 
-      return room
-    })
+      for (const bot of selected) {
+        await saveBotMeta(bot, groupMembershipPatch(botRosterMeta(bot, allMeta), groupName, true))
+      }
 
-    host.notify({ kind: 'info', message: `“${groupName}” created with ${selected.length} bots` })
-    onClose()
-    onCreated?.(groupName)
+      updateGroupChat(groupName, room => {
+        room.members = roomMembers
+        room.roomId = roomId
+
+        if (hostedRoom) {
+          room.hosted = hostedRoom.authority_gateway_id
+          room.hostedEpoch = hostedRoom.authority_epoch || 1
+          room.hostedConnectionId = hostPlan.homeConnectionId
+          room.continuityMode = hostPlan.kind === 'multi-gateway' ? 'distributed' : 'gateway'
+          room.continuityIssue = null
+        } else {
+          room.continuityMode = 'desktop'
+          room.continuityIssue = !hostedEligible ? hostPlanCopy?.description || null : null
+        }
+
+        if (image) {
+          room.image = image
+        }
+
+        return room
+      })
+
+      host.notify({ kind: 'info', message: `“${groupName}” created with ${selected.length} bots` })
+      onClose()
+      onCreated?.(groupName)
+    } catch (error) {
+      const rawError = error instanceof Error ? error.message : 'Could not create the group.'
+      setCreateError(
+        keepRunning
+          ? hostedClient?.describeHostedRoomCreationError(error) || rawError
+          : rawError
+      )
+    } finally {
+      setCreatePending(false)
+      createGuard.current = false
+    }
   }
 
   return jsx(Dialog, {
     open,
     onOpenChange: value => {
-      if (!value) {
+      if (!value && !createPending) {
         onClose()
       }
     },
@@ -12621,7 +14140,7 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
           children: [
             jsx(DialogTitle, { children: 'New Group Chat' }),
             jsx(DialogDescription, {
-              children: `Pick 2–${GROUP_CHAT_MAX_MEMBERS} bots. Local memberships sync through each Bot profile; cross-machine members stay scoped to this room.`
+              children: `Pick 2–${GROUP_CHAT_MAX_MEMBERS} bots to start a shared conversation.`
             })
           ]
         }),
@@ -12727,14 +14246,66 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
             })
           ]
         }),
+        selected.length >= 2
+          ? jsxs('details', {
+              className: 'group py-1',
+              children: [
+                jsxs('summary', {
+                  className:
+                    'flex cursor-pointer list-none items-center justify-between text-xs text-(--ui-text-secondary) marker:hidden',
+                  children: [
+                    'Advanced',
+                    jsx(Codicon, {
+                      name: 'chevron-right',
+                      className: 'text-[0.7rem] transition-transform group-open:rotate-90'
+                    })
+                  ]
+                }),
+                jsxs('div', {
+                  className: 'mt-2 flex items-start justify-between gap-4 border-t border-(--ui-stroke-secondary) pt-2',
+                  children: [
+                    jsxs('div', {
+                      className: 'min-w-0',
+                      children: [
+                        jsx('div', {
+                          className: 'text-xs font-medium text-foreground',
+                          children: hostPlanCopy?.title || 'Checking room continuity…'
+                        }),
+                        jsx('div', {
+                          className: 'mt-0.5 text-[0.6875rem] leading-relaxed text-(--ui-text-tertiary)',
+                          children: hostProbePending
+                            ? 'Checking the selected gateways…'
+                            : hostPlanCopy?.description || 'Keep Desktop open for this room.'
+                        })
+                      ]
+                    }),
+                    jsx(Switch, {
+                      'aria-label': 'Keep group work running when this app is closed',
+                      checked: keepRunning,
+                      disabled: hostProbePending || !hostedEligible,
+                      onCheckedChange: value => {
+                        keepRunningPreference.current = value ? 'on' : 'off'
+                        setKeepRunning(value)
+                      },
+                      size: 'xs'
+                    })
+                  ]
+                })
+              ]
+            })
+          : null,
+        createError
+          ? jsx(ErrorState, { title: 'Could not create the group', description: createError })
+          : null,
         jsxs(DialogFooter, {
           children: [
-            jsx(Button, { variant: 'secondary', onClick: onClose, children: 'Cancel' }),
+            jsx(Button, { variant: 'secondary', disabled: createPending, onClick: onClose, children: 'Cancel' }),
             jsx(Button, {
-              disabled: !canCreate,
-              title: selected.length < 2 ? 'Pick at least 2 bots' : undefined,
-              onClick: create,
-              children: `Create Group${selected.length ? ` (${selected.length})` : ''}`
+              disabled: !canCreate || createPending || hostProbePending,
+              onClick: () => void create(),
+              children: createPending
+                ? 'Creating…'
+                : `Create Group${selected.length ? ` (${selected.length})` : ''}`
             })
           ]
         })
@@ -12751,6 +14322,19 @@ function CreateGroupChatDialog({ open, roster, onClose, onCreated }) {
 
 function groupThreadOf(entry) {
   return entry?.thread || 'legacy'
+}
+
+function groupThreadReplyCount(entries) {
+  const visible = (entries || []).filter(item => {
+    const entry = item?.entry || item
+    return Boolean(
+      String(entry?.text || '').trim() ||
+      (Array.isArray(entry?.images) && entry.images.length) ||
+      (Array.isArray(entry?.attachments) && entry.attachments.length)
+    )
+  })
+
+  return Math.max(0, visible.length - 1)
 }
 
 function mintGroupThreadId() {
@@ -12985,7 +14569,7 @@ function GroupMentionInput({ members, onChange, onSubmitDraft, value, ...inputPr
  *  - approval: the command in a code row plus the server's choice set
  *    (once/session/always/deny) as buttons — no free text; approvals are a
  *    closed choice. Answer sends via the member's own source. */
-function GroupClarifyCard({ entry, members }) {
+function GroupClarifyCard({ entry, members, onAnswer = null }) {
   const { group } = entry
   const isApproval = entry.kind === 'approval'
   const member = members.find(m => groupMemberKey(m) === entry.memberKey) || members.find(m => m.name === entry.member)
@@ -13022,7 +14606,11 @@ function GroupClarifyCard({ entry, members }) {
 
     try {
       if (isApproval || !(entry.questions && entry.questions.length)) {
-        await answerGroupClarify(entry, member, answerFor(questions[0]))
+        if (onAnswer) {
+          await onAnswer(entry, answerFor(questions[0]))
+        } else {
+          await answerGroupClarify(entry, member, answerFor(questions[0]))
+        }
       } else {
         const answers = {}
 
@@ -13105,7 +14693,9 @@ function GroupClarifyCard({ entry, members }) {
                           return { ...prev, [q.qid]: next }
                         })
                       },
-                      children: choice
+                      children: isApproval
+                        ? ({ once: 'Allow once', deny: 'Deny' }[choice] || choice)
+                        : choice
                     }, `choice:${q.qid}:${choice}`)
                   })
                 })
@@ -13233,6 +14823,11 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
   const rooms = useValue($groupChats)
   const allMeta = useValue($botMeta)
   const room = rooms[group] || { log: [], running: false }
+  const hosted = Boolean(groupChatHostedGateway(room))
+  const hostedAttachmentsUnavailable = hosted && room.continuityMode === 'distributed'
+  const retryAction = Array.isArray(room.hostedPendingActions)
+    ? room.hostedPendingActions.find(action => action?.kind === 'retry')
+    : null
   const composerKey = groupComposerDraftKey(group, room)
   const composerKeyRef = useRef(composerKey)
   const [composerDraft, setComposerDraft] = useState(() => groupComposerDraftSnapshot(composerKey))
@@ -13276,6 +14871,7 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
         typeof value === 'function' ? value(current.pendingAttachments || {}) : value
     }))
   const [confirmDisband, setConfirmDisband] = useState(false)
+  const [confirmRetry, setConfirmRetry] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   // Click-to-disambiguate: which log entry is showing its speaker's full
   // @handle (the roster's name-device form when names collide across
@@ -13365,6 +14961,13 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
     }
 
     event.preventDefault()
+    if (hostedAttachmentsUnavailable) {
+      host.notify({
+        kind: 'info',
+        message: 'Files are not available across gateways yet.'
+      })
+      return
+    }
     void filesToGroupAttachments(files).then(picked => addImages(thread, picked))
   }
 
@@ -13383,6 +14986,13 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
     }
 
     event.preventDefault()
+    if (hostedAttachmentsUnavailable) {
+      host.notify({
+        kind: 'info',
+        message: 'Files are not available across gateways yet.'
+      })
+      return
+    }
     void filesToGroupAttachments(files).then(picked => addImages(replyThread, picked))
   }
 
@@ -13396,6 +15006,32 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
   const roomClarifies = Object.values(clarifyAll || {})
     .filter(entry => entry?.group === group)
     .sort((a, b) => (a.at || 0) - (b.at || 0))
+  const hostedApprovals = (Array.isArray(room.hostedPendingActions) ? room.hostedPendingActions : [])
+    .filter(action => action?.kind === 'approval' && typeof action?.request_id === 'string' && action.request_id)
+    .map(action => {
+      const member = members.find(
+        candidate =>
+          candidate.memberId === action.member_id ||
+          groupMemberKey(candidate) === action.member_id
+      )
+      const approval = action.approval && typeof action.approval === 'object' ? action.approval : {}
+
+      return {
+        group,
+        kind: 'approval',
+        memberKey: action.member_id,
+        member: member?.name || action.member_id,
+        requestId: String(action.request_id || ''),
+        question: typeof approval.description === 'string' ? approval.description : '',
+        command: typeof approval.command === 'string' ? approval.command : '',
+        choices: Array.isArray(approval.choices) && approval.choices.length
+          ? approval.choices.filter(choice => typeof choice === 'string' && choice)
+          : ['once', 'deny'],
+        multiSelect: false,
+        hostedAction: action
+      }
+    })
+  const pendingPrompts = [...roomClarifies, ...hostedApprovals]
   const availableMembers = members.filter(member => botSourceStatus(member).available).length
   const availabilityLabel = `${availableMembers} of ${members.length} available`
   const memberNames = members.map(b => displayName(b, botRosterMeta(b, allMeta))).join(', ') || 'No bots in this group chat'
@@ -13436,6 +15072,41 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
           children: members.length > 0 && availableMembers < members.length ? availabilityLabel : `${members.length} bots`
         })
       }),
+      hosted && room.hostedStatus?.label
+        ? jsx('span', {
+            className: 'shrink-0 text-[0.65rem] text-(--ui-text-tertiary)',
+            role: 'status',
+            children: room.hostedStatus.label
+          })
+        : null,
+      hosted && room.running
+        ? jsx(Tip, {
+            label: 'Stop room work',
+            children: jsx(Button, {
+              variant: 'ghost',
+              size: 'sm',
+              className: 'shrink-0 text-(--ui-text-tertiary) hover:text-foreground',
+              'aria-label': `Stop work in ${group}`,
+              onClick: () => void stopHostedGroupChat(group).catch(error =>
+                host.notify({ kind: 'error', message: error?.message || 'Could not stop room work.' })
+              ),
+              children: jsx(Codicon, { name: 'debug-stop' })
+            })
+        })
+        : null,
+      hosted && retryAction
+        ? jsx(Tip, {
+            label: 'Retry uncertain work',
+            children: jsx(Button, {
+              variant: 'ghost',
+              size: 'sm',
+              className: 'shrink-0 text-(--ui-text-tertiary) hover:text-foreground',
+              'aria-label': `Retry uncertain work in ${group}`,
+              onClick: () => setConfirmRetry(true),
+              children: jsx(Codicon, { name: 'refresh' })
+            })
+          })
+        : null,
       jsx(Tip, {
         label: `Group settings — rename ${group} or set a room picture`,
         children: jsx(Button, {
@@ -13672,14 +15343,20 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
   }
 
   const attachButton = thread =>
-    jsx(Button, {
-      type: 'button',
-      variant: 'ghost',
-      size: 'sm',
-      className: 'shrink-0 text-(--ui-text-tertiary) hover:text-foreground',
-      title: 'Attach files — every responding bot sees them',
-      onClick: () => void pickGroupAttachments().then(picked => addImages(thread, picked)),
-      children: jsx(Codicon, { name: 'attach' })
+    jsx(Tip, {
+      label: hostedAttachmentsUnavailable
+        ? 'Files are not available across gateways yet'
+        : 'Attach files — every responding bot sees them',
+      children: jsx(Button, {
+        type: 'button',
+        variant: 'ghost',
+        size: 'sm',
+        disabled: hostedAttachmentsUnavailable,
+        className: 'shrink-0 text-(--ui-text-tertiary) hover:text-foreground',
+        'aria-label': hostedAttachmentsUnavailable ? 'File sharing unavailable across gateways' : 'Attach files',
+        onClick: () => void pickGroupAttachments().then(picked => addImages(thread, picked)),
+        children: jsx(Codicon, { name: 'attach' })
+      })
     })
 
   // One log entry, rendered exactly as before conversation folding existed.
@@ -13755,8 +15432,11 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
                                     children: label
                                   }),
                               jsx('span', {
-                                className: 'text-[0.625rem] text-(--ui-text-quaternary)',
-                                children: relativeTime(entry.at)
+                                className: cn(
+                                  'text-[0.625rem] text-(--ui-text-quaternary)',
+                                  entry.failed && 'text-destructive'
+                                ),
+                                children: entry.failed ? 'Not sent' : entry.pending ? 'Sending…' : relativeTime(entry.at)
                               }),
                               entry.text.trim()
                                 ? jsx('div', {
@@ -13847,7 +15527,7 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
     const expanded = openThreads[id] ?? isNewest
 
     if (!expanded) {
-      const replies = entries.length - 1
+      const replies = groupThreadReplyCount(entries)
       const headText = stripPreviewMarkdown(head?.text || '').slice(0, 80)
 
       logChildren.push(
@@ -13950,7 +15630,10 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
     onDragOver: event => {
       if ([...(event.dataTransfer?.types || [])].includes('Files')) {
         event.preventDefault()
-        setDragOver(true)
+        // Background rooms do not transport bytes yet. Keep accepting the
+        // drop event so the browser does not navigate to the file, but do not
+        // advertise a drop target that will reject it.
+        if (!hostedAttachmentsUnavailable) setDragOver(true)
       }
     },
     onDragLeave: event => {
@@ -13984,13 +15667,19 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
                     children: 'Say something — every bot in this group hears the room.'
                   }, 'empty')
                 ]),
-            ...roomClarifies.map(entry =>
-              jsx(GroupClarifyCard, { entry, members }, `clarify:${entry.memberKey}:${entry.requestId}`)
+            ...pendingPrompts.map(entry =>
+              jsx(GroupClarifyCard, {
+                entry,
+                members,
+                onAnswer: entry.hostedAction
+                  ? (_pending, choice) => approveHostedGroupChat(group, entry.hostedAction, choice)
+                  : null
+              }, `clarify:${entry.memberKey}:${entry.requestId}`)
             ),
-            room.running
+            room.running && room.hostedStatus?.state !== 'queued'
               ? jsx('div', {
                   className: 'px-2 py-1 text-[0.7rem] italic text-(--ui-text-quaternary)',
-                  children: roomClarifies.length
+                  children: pendingPrompts.length
                     ? 'Waiting for your answer…'
                     : room.turn
                       ? `${groupSpeakerLabel(room.turn)} is thinking…`
@@ -14043,6 +15732,19 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
         members,
         open: settingsOpen,
         onClose: () => setSettingsOpen(false)
+      }),
+      jsx(ConfirmDialog, {
+        open: confirmRetry,
+        title: 'Retry uncertain work?',
+        description:
+          'The earlier attempt may already have finished. Retrying can repeat side effects.',
+        confirmLabel: 'Retry',
+        busyLabel: 'Retrying…',
+        doneLabel: 'Retried',
+        onClose: () => setConfirmRetry(false),
+        onConfirm: async () => {
+          await retryHostedGroupChat(group, retryAction?.task_id)
+        }
       }),
       jsx(ConfirmDialog, {
         open: confirmDisband,
@@ -15221,7 +16923,7 @@ function BotsPane() {
                         children: [jsx(Codicon, { name: 'hubot', className: 'mr-1.5' }), 'New Bot']
                       }),
                       jsxs(DropdownMenuItem, {
-                        disabled: activeSourceRoster.length < 2,
+                        disabled: roster.length < 2,
                         onSelect: () => setGroupCreateOpen(true),
                         children: [jsx(Codicon, { name: 'organization', className: 'mr-1.5' }), 'New Group Chat']
                       })
@@ -15608,15 +17310,18 @@ export default {
   register(ctx) {
     pluginCtx = ctx
     groupChatSyncDisposed = false
+    hostedRoomSyncDisposed = false
     startFaceClock()
     // The cross-connection relay rides every gateway socket this Desktop
     // holds: roster sync + envelope drain/deliver/reply loops.
     startBotRelay()
+    void startHostedRoomSync(ctx.storage).catch(() => scheduleHostedRoomSync())
     // Disabling the plugin (or a hot reload) must actually stop the clock —
     // before this, the rAF loop + 1Hz document scan ran until app restart.
     if (typeof ctx.onDispose === 'function') {
       ctx.onDispose(stopFaceClock)
       ctx.onDispose(stopBotRelay)
+      ctx.onDispose(stopHostedRoomSync)
     }
 
     // @-mention autocomplete: typing "@rese…" in ANY composer offers the
@@ -15735,31 +17440,7 @@ export default {
       Promise.resolve(ctx.storage?.get?.('group-chats'))
         .then(async value => {
           if (value && typeof value === 'object' && !Array.isArray(value)) {
-            const rooms = {}
-
-            for (const [name, room] of Object.entries(value)) {
-              if (room && Array.isArray(room.log)) {
-                rooms[name] = {
-                  // Pre-thread entries get synthetic thread ids on hydrate so
-                  // every UI/engine path can assume entry.thread exists.
-                  log: assignLegacyThreads(room.log),
-                  watermarks: room.watermarks && typeof room.watermarks === 'object' ? room.watermarks : {},
-                  sessions: room.sessions && typeof room.sessions === 'object' ? room.sessions : {},
-                  sessionOwners: room.sessionOwners && typeof room.sessionOwners === 'object' ? room.sessionOwners : {},
-                  stranded: room.stranded && typeof room.stranded === 'object' ? room.stranded : {},
-                  // #93129: rehydrate sticky stop holds with the same shape
-                  // guard as the other maps — a held bot stays held across
-                  // window restarts until explicitly released.
-                  holds: room.holds && typeof room.holds === 'object' ? room.holds : {},
-                  members: Array.isArray(room.members) ? room.members : [],
-                  roomId: typeof room.roomId === 'string' && room.roomId ? room.roomId : null,
-                  image: typeof room.image === 'string' && room.image ? room.image : null,
-                  syncRevision: Math.max(0, Number(room.syncRevision || 0)),
-                  epoch: 0,
-                  running: false
-                }
-              }
-            }
+            const rooms = hydratePersistedGroupChatRooms(value)
 
             $groupChats.set({ ...rooms, ...$groupChats.get() })
 
