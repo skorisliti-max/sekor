@@ -221,11 +221,18 @@ _CUA_TELEMETRY_ENV_VAR = "CUA_DRIVER_RS_TELEMETRY_ENABLED"
 
 
 def _computer_use_cfg() -> Dict[str, Any]:
-    """The ``computer_use`` config block, or ``{}`` when config is unreadable."""
-    try:
-        from hermes_cli.config import load_config
+    """The ``computer_use`` config block, or ``{}`` when config is unreadable.
 
-        return (load_config() or {}).get("computer_use") or {}
+    Read-only fast path: several consumers sit on hot paths (the typed-browser
+    refusal postprocess reads ``grant_existing_profile`` on every typed call),
+    so this uses ``load_config_readonly`` — hermes_cli's stat-keyed cache
+    without the whole-config deepcopy. Callers must never mutate the returned
+    block.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        return (load_config_readonly() or {}).get("computer_use") or {}
     except Exception:
         return {}
 
@@ -327,6 +334,112 @@ def _cua_grant_existing_profile() -> bool:
     would answer the launch.
     """
     return bool(_computer_use_cfg().get("grant_existing_profile", False))
+
+
+# Driver refusal codes that mean "the existing browser profile needs human
+# consent before DevTools access". A stale launch grant makes every one of
+# these unsatisfiable until the session is rebound (#93068).
+_CONSENT_REFUSAL_CODES = frozenset({"browser_consent_required"})
+
+# Known driver prose for the verify-ladder consent refusal: the refusal code
+# (``browser_wrong_target_refused``) carries no consent term, so the message
+# must be matched — but only the driver's own phrasing. A generic refusal
+# whose prose happens to mention consent (an OS permissions dialog, a system
+# prompt) is NOT consent-family: rewriting it would discard the driver's
+# actual instructions (#93068 review).
+_CONSENT_MESSAGE_PHRASES = frozenset({"remote-debugging consent", "consent sheet"})
+
+
+def _is_consent_refusal(payload: Dict[str, Any]) -> bool:
+    """True when a refused driver payload is about existing-profile consent.
+
+    The refusal code is the primary signal (``browser_consent_required``),
+    but the driver also emits verify-ladder refusals whose message names the
+    Chrome remote-debugging consent sheet (e.g. ``browser_wrong_target_refused``
+    — "no exact Chrome remote-debugging consent sheet appeared"). Under a
+    stale launch grant those are equally unsatisfiable, so the known consent
+    phrases in the message match too. Never matches successful payloads, and
+    never matches prose that merely mentions consent without the driver's
+    phrasing.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("ok") is True or payload.get("status") == "ok":
+        return False
+    code = payload.get("code")
+    if isinstance(code, str) and code:
+        lowered = code.lower()
+        if lowered in _CONSENT_REFUSAL_CODES or "consent" in lowered:
+            return True
+    message = payload.get("message")
+    if not isinstance(message, str):
+        return False
+    lowered_message = message.lower()
+    return any(
+        phrase in lowered_message for phrase in _CONSENT_MESSAGE_PHRASES
+    )
+
+
+def _annotate_browser_harness_hint(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Annotate driver guidance that names a helper absent from the PATH.
+
+    cua-driver refusal text can recommend ``browser-harness mac-approve``
+    while that command is not a standalone binary on the user's shell PATH —
+    it ships inside the cua-driver install. Name where it lives instead of
+    letting the passthrough imply a bare command exists (#93068).
+    """
+    if not isinstance(payload, dict):
+        return payload
+    # Mirror `_is_consent_refusal`: success results are never guidance, even
+    # when their message happens to quote the helper name (#93068 review).
+    if payload.get("ok") is True or payload.get("status") == "ok":
+        return payload
+    message = payload.get("message")
+    if not isinstance(message, str) or "browser-harness" not in message:
+        return payload
+    annotated = dict(payload)
+    annotated["message"] = (
+        message
+        + " (Note: `browser-harness` is not a standalone command on your "
+        "shell PATH — it is part of the cua-driver install. Run "
+        "`hermes computer-use status` to locate the installed driver binary "
+        "and invoke the helper through it.)"
+    )
+    return annotated
+
+
+def _stale_grant_refusal(
+    payload: Dict[str, Any],
+    *,
+    bound_grant: bool,
+    granted_now: bool,
+) -> Dict[str, Any]:
+    """Rewrite consent-family refusals into the one actionable blocker.
+
+    When the config now carries ``computer_use.grant_existing_profile`` but
+    the running driver was launched before it existed, that runtime can
+    never honor the grant: it was launched without ``--grant
+    existing-profile`` and no amount of accepting Chrome consent prompts
+    will change that. The only correct action is binding a fresh session,
+    and the refusal says so exactly once instead of looping between a
+    successful config write and a repeating driver refusal (#93068).
+    """
+    if bound_grant or not granted_now or not _is_consent_refusal(payload):
+        return payload
+    return {
+        "ok": False,
+        "status": "refused",
+        "code": "browser_existing_profile_grant_stale",
+        "message": (
+            "computer_use.grant_existing_profile is enabled now, but this "
+            "computer-use session was started before it was set. The grant "
+            "is handed to the cua-driver runtime at launch and cannot take "
+            "effect mid-session. Start a new Hermes session (or restart the "
+            "agent) and retry — the driver will relaunch with the grant and "
+            "no repeated Chrome consent prompts will be needed."
+        ),
+        "driver_refusal": payload,
+    }
 
 
 def _manifest_is_mode_independent(path: str) -> bool:
@@ -1720,6 +1833,10 @@ class _CuaDriverSession:
         # receives it. Select and own a private endpoint so an existing
         # default daemon cannot reject or silently miss the requested grant.
         self._owned_standard_runtime_socket: Optional[str] = None
+        # The existing-profile grant baked into THIS runtime's launch args,
+        # re-read by start() at every launch (lazy first start and each
+        # post-reset relaunch). None = this session has never launched.
+        self._grant_existing_profile_at_launch: Optional[bool] = None
         self._transport_generation = 0
         self._transport_reset_callback: Optional[Any] = None
 
@@ -1763,9 +1880,14 @@ class _CuaDriverSession:
                 child_env = self._embedded_daemon.child_env()
             else:
                 command, args = _resolve_mcp_invocation(driver_cmd)
+                # Bake the grant start() recorded for this exact launch —
+                # never re-read config here, or the bake could diverge from
+                # the snapshot refusal rewriting compares against (#93068).
                 args, owned_socket = _standard_runtime_launch_args(
                     args,
-                    grant_existing_profile=_cua_grant_existing_profile(),
+                    grant_existing_profile=bool(
+                        self._grant_existing_profile_at_launch
+                    ),
                     platform=sys.platform,
                     socket_path=self._owned_standard_runtime_socket,
                 )
@@ -1878,6 +2000,13 @@ class _CuaDriverSession:
         with self._lock:
             if self._started:
                 return
+            # Re-read the existing-profile grant at THIS launch. The runtime
+            # honors only what is baked into its launch args, and every
+            # launch — the lazy first one and each post-reset relaunch —
+            # passes through here. The snapshot therefore always describes
+            # the runtime in flight, never a bind-time value the user may
+            # have changed since (#93068).
+            self._grant_existing_profile_at_launch = _cua_grant_existing_profile()
             # A previous transport may have died without taking down its
             # private app daemon. Stop that exact endpoint before relaunching
             # with --grant; grants cannot modify an already-running runtime.
@@ -2739,6 +2868,16 @@ class CuaDriverBackend(ComputerUseBackend):
         if permission_mode not in {"standard", "bounded", "unrestricted"}:
             raise ValueError(f"unsupported cua-driver permission mode: {permission_mode}")
         self.permission_mode = permission_mode
+        # The existing-profile grant is handed to the driver at launch
+        # (`--grant existing-profile`) and is immutable for the life of that
+        # runtime. The grant is NOT snapshotted here: the runtime launches
+        # lazily (first driver call) and re-launches on transport resets,
+        # and each launch re-reads the config in _CuaDriverSession.start()
+        # (recorded as `_grant_existing_profile_at_launch`). Reading it at
+        # bind time would drift from the launch args in both windows and
+        # misreport a mid-session `hermes config set` as "restart the
+        # session" even when the launched runtime already has the grant
+        # (#93068).
         if permission_mode == "unrestricted":
             # Carry the manifest into unrestricted too. It is optional here
             # (unlike bounded), but when the user declared one it still caps
@@ -3946,6 +4085,78 @@ class CuaDriverBackend(ComputerUseBackend):
         # property. It is a standalone native focus operation, not a
         # session-scoped input action.
         return self._action("bring_to_front", args, inject_session=False)
+
+    # ── Typed browser (cua-driver 0.9 contract) ───────────────────
+    def _postprocess_browser_refusal(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize driver browser refusals into one actionable contract.
+
+        Two recovery-path defects share a root cause (#93068):
+
+        * a mid-session ``hermes config set computer_use.grant_existing_profile
+          true`` writes a value the running driver can never see (the grant is
+          baked into the launch args at launch time), so consent refusals loop
+          forever unless the refusal states the rebind action; and
+        * driver guidance naming ``browser-harness mac-approve`` recommends a
+          helper that is not on the user's PATH, so the passthrough says where
+          it lives.
+
+        The launch-grant comparison reads ``_grant_existing_profile_at_launch``
+        — recorded by ``_CuaDriverSession.start()`` at every launch — so the
+        rewrite fires only when the runtime in flight demonstrably launched
+        without the grant. Before any launch (lazy-start window) and after a
+        relaunch that baked the grant (transfer-reset window), the refusal
+        passes through untouched.
+        """
+        payload = _annotate_browser_harness_hint(payload)
+        session = getattr(self, "_session", None)
+        bound_grant = getattr(session, "_grant_existing_profile_at_launch", None)
+        if bound_grant is None:
+            # This backend's runtime has not launched yet; the (re)launch
+            # re-reads the grant at start(), so a stale-grant verdict would
+            # be premature. Host-side refusals pass through as-is.
+            return payload
+        try:
+            granted_now = _cua_grant_existing_profile()
+        except Exception:
+            granted_now = False
+        return _stale_grant_refusal(
+            payload, bound_grant=bool(bound_grant), granted_now=granted_now
+        )
+
+    def typed_browser_state(self, **kwargs: Any) -> Dict[str, Any]:
+        """Exact-bind a native browser window or read fresh semantic state."""
+        return self._postprocess_browser_refusal(
+            self._browser_route().observe(**kwargs)
+        )
+
+    def typed_browser_prepare(self, **kwargs: Any) -> Dict[str, Any]:
+        """Prepare an explicitly approved driver-owned browser profile.
+
+        The authorization inputs are resolved here, from config and this
+        backend's immutable mode — never from model-supplied kwargs.
+        """
+        kwargs.pop("grant_existing_profile", None)
+        kwargs.pop("permission_mode", None)
+        result = self._browser_route().prepare(
+            grant_existing_profile=_cua_grant_existing_profile(),
+            permission_mode=self.permission_mode,
+            **kwargs,
+        )
+        # The stale-grant rewrite is scoped to existing-profile attachment;
+        # an isolated launch must never be rewritten into profile advice.
+        if kwargs.get("profile_mode") != "existing_profile":
+            return _annotate_browser_harness_hint(result)
+        return self._postprocess_browser_refusal(result)
+
+    def typed_browser_action(
+        self,
+        driver_tool: str,
+        *,
+        tab_id: Optional[str] = None,
+        args: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run one namespaced typed-browser mutation in this exact route."""
+        return self._browser_route().mutate(driver_tool, tab_id=tab_id, args=args)
 
     # ── Pointer + display introspection ─────────────────────────────
 
