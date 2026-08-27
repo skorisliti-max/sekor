@@ -329,6 +329,64 @@ describe('SessionTile workspace scope', () => {
   })
 })
 
+describe('patchSessionTile / sessionTileOwnerRoute resolve bot-workspace twins (#92454-class)', () => {
+  afterEach(() => {
+    $sessionTiles.set([])
+  })
+
+  // Two DIFFERENT bot workspaces can persist a tile with the SAME
+  // storedSessionId (a restored backup, a copied state.db) — this is the
+  // same collision class #95895 fixed for the sidebar's session rows, but
+  // for the shared __bots_workspace__ tile bucket, which is never filtered
+  // by profile at all, so both twins are simultaneously present in
+  // $sessionTiles.
+  const twinA: SessionTile = {
+    ownerRoute: { connectionId: 'conn-a', mode: 'remote', profile: 'oxcoder', targetProfile: 'oxcoder' },
+    runtimeId: 'runtime-a',
+    storedSessionId: 'twin',
+    workspaceMode: 'bots',
+    workspaceOwnerKey: 'bot:a'
+  }
+  const twinB: SessionTile = {
+    ownerRoute: { connectionId: 'conn-b', mode: 'remote', profile: 't2oracle', targetProfile: 't2oracle' },
+    runtimeId: 'runtime-b',
+    storedSessionId: 'twin',
+    workspaceMode: 'bots',
+    workspaceOwnerKey: 'bot:b'
+  }
+
+  it('patchSessionTile only touches the tile matching the given workspaceOwnerKey, leaving its twin untouched', () => {
+    $sessionTiles.set([twinA, twinB])
+
+    patchSessionTile('twin', { runtimeId: 'runtime-a-recovered' }, 'bot:a')
+
+    const [a, b] = $sessionTiles.get()
+
+    expect(a).toMatchObject({ runtimeId: 'runtime-a-recovered', workspaceOwnerKey: 'bot:a' })
+    expect(b).toMatchObject({ runtimeId: 'runtime-b', workspaceOwnerKey: 'bot:b' })
+  })
+
+  it('patchSessionTile without a workspaceOwnerKey patches only the first match, never both twins', () => {
+    $sessionTiles.set([twinA, twinB])
+
+    patchSessionTile('twin', { runtimeId: 'runtime-ambiguous' })
+
+    const [a, b] = $sessionTiles.get()
+
+    expect(a).toMatchObject({ runtimeId: 'runtime-ambiguous' })
+    // The second twin must never receive the same patch — the pre-fix
+    // `.map()` over every bare-id match assigned this runtime id to BOTH.
+    expect(b).toMatchObject({ runtimeId: 'runtime-b' })
+  })
+
+  it('sessionTileOwnerRoute resolves the exact twin when given its workspaceOwnerKey', () => {
+    $sessionTiles.set([twinA, twinB])
+
+    expect(sessionTileOwnerRoute('twin', 'bot:b')).toEqual(twinB.ownerRoute)
+    expect(sessionTileOwnerRoute('twin', 'bot:a')).toEqual(twinA.ownerRoute)
+  })
+})
+
 describe('closeAllOpenSessionTiles persists Bot Mode Close All (#94137)', () => {
   afterEach(() => {
     $activeGatewayProfile.set('default')
