@@ -50,8 +50,22 @@ def set_current_write_origin(origin: str) -> contextvars.Token[str]:
 
     Returns a Token the caller must pass to reset_current_write_origin
     in a finally block.
+
+    Binding ``background_review`` also installs the shared read-before-write
+    mark store on *this* context so later tool-worker snapshots can see
+    ``skill_view`` marks. Creating that store inside a worker copy does
+    not propagate back to the parent (or to the next tool call).
     """
-    return _write_origin.set(origin or "foreground")
+    bound = origin or "foreground"
+    token = _write_origin.set(bound)
+    if bound == BACKGROUND_REVIEW:
+        try:
+            from tools.skill_manager_tool import ensure_background_review_read_marks
+
+            ensure_background_review_read_marks()
+        except Exception:
+            pass
+    return token
 
 
 def reset_current_write_origin(token: contextvars.Token[str]) -> None:
