@@ -11,6 +11,8 @@ import io
 import os
 from pathlib import Path
 
+import pytest
+
 import hermes_cli.doctor as doctor_mod
 
 
@@ -57,6 +59,7 @@ def test_silent_when_never_anchored(monkeypatch, tmp_path):
     assert out == ""
 
 
+@pytest.mark.macos_only
 def test_heals_anchored_venv(monkeypatch, tmp_path):
     monkeypatch.setattr(doctor_mod.sys, "platform", "darwin")
     root, source, venv_py = _build_anchored_checkout(tmp_path)
