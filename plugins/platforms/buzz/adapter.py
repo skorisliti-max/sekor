@@ -25,11 +25,12 @@ Configuration in config.yaml::
             cli_path: ""               # path to the buzz binary (default: PATH, then ~/bin/buzz)
             credentials_file: ""       # JSON file holding the nsec (fallback for BUZZ_PRIVATE_KEY)
             allowed_users: []          # empty = allow all; entries are hex pubkeys or npubs
+            reaction_only_users: []    # acknowledge explicit tags without dispatching; allowed_users wins on overlap
 
 Or via environment variables (overrides config.yaml):
     BUZZ_RELAY_URL, BUZZ_CHANNELS, BUZZ_HOME_CHANNEL, BUZZ_POLL_INTERVAL,
     BUZZ_CLI_PATH, BUZZ_CREDENTIALS_FILE, BUZZ_ALLOWED_USERS,
-    BUZZ_ALLOW_ALL_USERS
+    BUZZ_REACTION_ONLY_USERS, BUZZ_ALLOW_ALL_USERS
 
 The only secret is BUZZ_PRIVATE_KEY (nsec or hex) — it belongs in
 ``~/.hermes/.env``.  It is passed to the CLI via the subprocess
@@ -408,6 +409,23 @@ class BuzzAdapter(BasePlatformAdapter):
         self._allowed_pubkeys: set = {
             normalized
             for entry in raw_allowed
+            if isinstance(entry, str) and (normalized := _normalize_user_ref(entry))
+        }
+
+        # Verified local-agent identities may acknowledge explicit tags without
+        # gaining prompt/dispatch authority. This keeps the human allow-list
+        # intact while providing receipt visibility for agent-authored notes.
+        # If a pubkey appears in both sets, allowed_users takes precedence: the
+        # normal authorized dispatch path runs and this reaction-only path does not.
+        raw_reaction_only = (
+            os.getenv("BUZZ_REACTION_ONLY_USERS")
+            or extra.get("reaction_only_users", [])
+        )
+        if isinstance(raw_reaction_only, str):
+            raw_reaction_only = raw_reaction_only.split(",")
+        self._reaction_only_pubkeys: set = {
+            normalized
+            for entry in raw_reaction_only
             if isinstance(entry, str) and (normalized := _normalize_user_ref(entry))
         }
 
@@ -1039,6 +1057,19 @@ class BuzzAdapter(BasePlatformAdapter):
         # Adapter-level allow-list (the gateway applies BUZZ_ALLOWED_USERS /
         # BUZZ_ALLOW_ALL_USERS centrally as well; empty list = no filter here).
         if self._allowed_pubkeys and pubkey not in self._allowed_pubkeys:
+            explicitly_tagged = any(
+                isinstance(tag, (list, tuple))
+                and len(tag) > 1
+                and tag[0] == "p"
+                and str(tag[1]).lower() == self._self_pubkey
+                for tag in event.get("tags") or []
+            )
+            if (
+                pubkey in self._reaction_only_pubkeys
+                and explicitly_tagged
+                and self._is_mentioned(content)
+            ):
+                await self.send_reaction(channel_id, event_id, "👀")
             logger.debug("Buzz: ignoring message from unauthorized pubkey %s…", pubkey[:8])
             return
 
@@ -1312,6 +1343,11 @@ def _apply_yaml_config(yaml_cfg: dict, buzz_cfg: dict) -> Optional[dict]:
         if isinstance(allowed, (list, tuple)):
             allowed = ",".join(str(a) for a in allowed)
         os.environ["BUZZ_ALLOWED_USERS"] = str(allowed)
+    reaction_only = extra.get("reaction_only_users")
+    if reaction_only is not None and not os.getenv("BUZZ_REACTION_ONLY_USERS"):
+        if isinstance(reaction_only, (list, tuple)):
+            reaction_only = ",".join(str(v) for v in reaction_only)
+        os.environ["BUZZ_REACTION_ONLY_USERS"] = str(reaction_only)
     if "allow_all_users" in extra and not os.getenv("BUZZ_ALLOW_ALL_USERS"):
         os.environ["BUZZ_ALLOW_ALL_USERS"] = str(extra["allow_all_users"]).lower()
     if "require_mention" in extra and not os.getenv("BUZZ_REQUIRE_MENTION"):
