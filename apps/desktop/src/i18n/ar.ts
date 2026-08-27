@@ -16,7 +16,6 @@ export const ar = defineLocale({
     failedTitle: 'فشل الرفع',
     failedHint:
       'يمكنك أيضاً تشغيل `hermes debug share --nous` من الطرفية، أو `hermes debug share --local` لعرض التقرير دون رفعه.',
-    handoffLead: 'تابع النقاش في:',
     links: {
       github: 'GitHub Issues',
       portal: 'دعم بوابة Nous',
@@ -1796,8 +1795,7 @@ export const ar = defineLocale({
       openInSplit: 'فتح في تقسيم',
       ownedByProfile: profile => `مملوكة للملف الشخصي ${profile}`,
       untitledChat: id => `محادثة ${id}`,
-      handoffOrigin: platform => `قادمة من ${platform}`,
-      renamed: 'تمت إعادة التسمية',
+        renamed: 'تمت إعادة التسمية',
       renameFailed: 'فشلت إعادة التسمية',
       renameTitle: 'إعادة تسمية الجلسة',
       renameDesc: '',
@@ -2821,13 +2819,6 @@ export const ar = defineLocale({
     noClipboardImage: 'لا توجد صورة في الحافظة',
     clipboardPasteFailed: 'فشل اللصق من الحافظة',
     dropFiles: 'أفلت الملفات هنا',
-    handoff: {
-      pickPlatform: 'اختر وجهة',
-      success: platform => `تم التسليم إلى ${platform}. استأنف هنا في أي وقت.`,
-      systemNote: platform => `↻ تم التسليم إلى ${platform} — استأنف هنا في أي وقت.`,
-      failed: error => `فشل التسليم: ${error}`,
-      timedOut: 'انتهت المهلة في انتظار البوابة. هل `hermes gateway` قيد التشغيل؟'
-    }
   },
   errors: {
     genericFailure: 'حدث خطأ',
