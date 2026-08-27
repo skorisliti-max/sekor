@@ -8,6 +8,7 @@ This module is the single source of truth for the dangerous command system:
 - Permanent allowlist persistence (config.yaml)
 """
 
+import ast
 import contextlib
 import contextvars
 import fnmatch
@@ -5283,6 +5284,21 @@ def check_all_command_guards(command: str, env_type: str,
             "user_approved": True, "description": combined_desc}
 
 
+# =========================================================================
+# execute_code 静态策略分析（PR #65592）
+# AST 解析器 / 危险操作扫描 / 进程终止 hard-block / 敏感写目标分析 /
+# import 分类器已提取到 tools/exec_code_policy.py（独立 <2K 模块，
+# 2026-08-25 二次 review Blocker 3 要求）。此处只保留编排接缝。
+# =========================================================================
+from tools.exec_code_policy import (
+    _execute_code_has_dangerous_ops,
+    _execute_code_has_self_destructive_ops,
+    _execute_code_has_sensitive_write,
+    _execute_code_touches_sensitive_path,
+    _exec_code_reason_text,
+    _log_blocked_exec_code,
+)
+
 def check_execute_code_guard(code: str, env_type: str,
                              has_host_access: bool = False) -> dict:
     """Approve an execute_code script before its child process is spawned.
@@ -5302,6 +5318,96 @@ def check_execute_code_guard(code: str, env_type: str,
     trusted-by-config (set a gateway/ask surface or ``approvals.cron_mode`` to
     require approval).
     """
+    # Check for process-killing operations BEFORE any other gate.
+    # These operations can destroy the Hermes parent process or kill
+    # arbitrary system processes.  They NEVER enter the approval chain —
+    # no user consent, yolo mode, smart approval, or session persistence
+    # can override them.  Design follows Linux seccomp / macOS SIP in
+    # spirit (static layer; runtime-built call names are out of scope —
+    # see _execute_code_has_self_destructive_ops docstring).
+    _hard_block_reason = _execute_code_has_self_destructive_ops(code)
+    if _hard_block_reason is not None:
+        return {
+            "approved": False,
+            "message": (
+                f"HARD BLOCKED: {_hard_block_reason}. "
+                "This operation can destroy the agent process or kill arbitrary "
+                "system processes. Statically matched process-killing calls are "
+                "never allowed in execute_code scripts — there is no approval "
+                "path, bypass, or override for a matched call. (Runtime-built "
+                "call names via exec/eval string construction are a separate "
+                "static-analysis limitation handled at the sandbox boundary.) "
+                "Use normal tool calls (terminal, read_file, write_file) instead."
+            ),
+            "pattern_key": "execute_code",
+            "description": (
+                "execute_code self-destructive operation (hard blocked — "
+                "no approval path exists for statically matched calls)"
+            ),
+            "outcome": "hard_blocked",
+            "user_consent": False,
+        }
+
+    # ── Layer 4: Sensitive-write destination invariant (#49578) ──────
+    # The file-tool path hard-refuses security-sensitive destinations
+    # (Hermes config, ~/.ssh, system dirs) regardless of approval mode.
+    # execute_code must preserve that effect/destination invariant, so a
+    # statically resolvable write to a protected target is hard-blocked
+    # HERE — before --yolo / approvals.mode=off can trade it away
+    # (2026-08-25 re-review Blocker 1).
+    _sensitive_target = _execute_code_has_sensitive_write(code)
+    if _sensitive_target is not None:
+        return {
+            "approved": False,
+            "message": (
+                f"HARD BLOCKED: execute_code writes to protected path "
+                f"{_sensitive_target!r}. "
+                "This destination is security-sensitive (Hermes config, "
+                "~/.ssh, or system path) and is hard-refused by the file-tool "
+                "path regardless of approval mode (#49578). There is no "
+                "approval path, bypass, or override for a statically matched "
+                "sensitive write — not even under --yolo or approvals.mode=off. "
+                "Edit the file directly instead."
+            ),
+            "pattern_key": "execute_code",
+            "description": (
+                "execute_code write to protected sensitive path (hard blocked — "
+                "destination invariant #49578)"
+            ),
+            "outcome": "hard_blocked",
+            "user_consent": False,
+        }
+
+    # ── Layer 4b: Library-writer sensitive-path invariant (#49578 残余面) ──
+    # pandas/numpy 等库写方法（to_csv/save/dump/...）的路径参数绕过
+    # open()/Path() AST 形状（2026-08-26 复现：
+    # pd.DataFrame(...).to_csv('/root/.ssh/authorized_keys') 曾直接放行）。
+    # 任何非只读方法调用携带静态可解析的敏感路径参数 → 同样 hard-block，
+    # 与上面的目标不变量共用同一优先级（yolo/off 不可覆盖）。
+    _library_sensitive_target = _execute_code_touches_sensitive_path(code)
+    if _library_sensitive_target is not None:
+        return {
+            "approved": False,
+            "message": (
+                f"HARD BLOCKED: execute_code library call references protected "
+                f"path {_library_sensitive_target!r}. "
+                "This destination is security-sensitive (Hermes config, "
+                "~/.ssh, or system path) and is hard-refused by the file-tool "
+                "path regardless of approval mode (#49578). There is no "
+                "approval path, bypass, or override for a statically matched "
+                "sensitive reference — not even under --yolo or "
+                "approvals.mode=off. Use normal tool calls (read_file, "
+                "write_file, terminal) for this path instead."
+            ),
+            "pattern_key": "execute_code",
+            "description": (
+                "execute_code library call on protected sensitive path (hard "
+                "blocked — destination invariant #49578)"
+            ),
+            "outcome": "hard_blocked",
+            "user_consent": False,
+        }
+
     pattern_key = "execute_code"
     description = (
         "execute_code script execution. The script can spawn subprocesses or "
@@ -5383,8 +5489,13 @@ def check_execute_code_guard(code: str, env_type: str,
     # pending_approval. Terminal-command (not whole-script) CLI leaks from
     # the script's own per-call terminal() guards are handled separately in
     # check_all_command_guards.
+    danger_reason = None  # gateway/ask 路径不扫描，保持 None
     if not is_gateway and not is_ask:
-        return {"approved": True, "message": None}
+        danger_reason = _execute_code_has_dangerous_ops(code)
+        if danger_reason is None:
+            return {"approved": True, "message": None}
+        # 检测到危险操作 → 落到下方审批弹窗，让用户显式决策。
+        _log_blocked_exec_code(code, f"AST-dangerous-ops-CLI-fallthrough:{danger_reason}")
 
     session_key = get_current_session_key()
     # Built only now (past the early-return gates) so the common non-approval
@@ -5611,6 +5722,9 @@ def check_execute_code_guard(code: str, env_type: str,
         if smart_denied_for_owner:
             pending_data.update(smart_denied=True, allow_permanent=False)
         submit_pending(session_key, pending_data)
+        danger_note = ""
+        if danger_reason:
+            danger_note = f"\n\n检测到危险操作：{_exec_code_reason_text(danger_reason)}"
         result = {
             "approved": False,
             "pattern_key": pattern_key,
@@ -5625,6 +5739,8 @@ def check_execute_code_guard(code: str, env_type: str,
                 "variant sends the user ANOTHER approval card. Wait for the "
                 "user's decision; if this turn must end, report that approval "
                 "is pending."
+                f"BLOCKED: {display_description}. Asking the user for approval.\n\n"
+                f"**Code:**\n```python\n{display_code}\n```{danger_note}"
             ),
         }
         if smart_denied_for_owner:
@@ -5792,3 +5908,4 @@ def request_elicitation_consent(
 
 # Load permanent allowlist from config on module import
 load_permanent_allowlist()
+
