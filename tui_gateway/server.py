@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional
 
 from agent.secret_scope import (
     build_profile_secret_scope,
@@ -53,6 +53,37 @@ from tui_gateway.transport import (
 )
 
 logger = logging.getLogger(__name__)
+
+# First-party observer-hook consumer: LLM streaming perf metrics (TTFT /
+# generation window / output tokens). Registered idempotently; data is delivered
+# via the stream_perf field on message.complete and the real-time stream.perf event.
+from tui_gateway.stream_perf_hooks import register_stream_perf_hooks
+
+# agent.session_id → UI sid mapping: hooks key on the agent-internal session id,
+# while real-time events must route to the frontend stat bar by UI sid.
+_AGENT_TO_UI: Dict[str, str] = {}
+_AGENT_TO_UI_LOCK = threading.Lock()
+
+
+def _on_stream_perf_update(agent_sid: str, perf: dict) -> None:
+    """Push real-time stream.perf (incremental) to the matching UI session.
+
+    Fired from the agent thread (synchronous post_api_request invoke); skipped
+    when no mapping exists — the whole-turn stream_perf on message.complete is
+    the fallback that guarantees final consistency.
+    """
+    with _AGENT_TO_UI_LOCK:
+        ui_sid = _AGENT_TO_UI.get(agent_sid)
+    if not ui_sid:
+        return
+    try:
+        _emit("stream.perf", ui_sid, {"perf": perf})
+    except Exception:
+        logger.debug("stream.perf emit failed", exc_info=True)
+
+
+_STREAM_PERF = register_stream_perf_hooks()
+_STREAM_PERF.set_on_update(_on_stream_perf_update)
 
 _hermes_home = get_hermes_home()
 load_hermes_dotenv(
@@ -11680,6 +11711,13 @@ def _run_prompt_submit(
         len(images),
     )
     _emit("message.start", sid)
+    # Aggregation key must be the agent.session_id: the official hooks
+    # (post_api_request / on_stream_delta) key on the agent-internal session id,
+    # which differs from the UI-side sid.
+    _agent_sid = getattr(agent, "session_id", "") or sid
+    with _AGENT_TO_UI_LOCK:
+        _AGENT_TO_UI[_agent_sid] = sid
+    _STREAM_PERF.begin_turn(_agent_sid)
 
     def run():
         # The conversation runs on a fresh thread, so ContextVars from the RPC
@@ -12166,6 +12204,15 @@ def _run_prompt_submit(
                 status = "complete"
 
             payload = {"text": raw, "usage": _get_usage(agent), "status": status}
+            # Whole-turn LLM streaming perf metrics (aggregated from official
+            # hooks: TTFT / generation window / output tokens) for the frontend
+            # stat bar. Keyed consistently with the hook-side session id.
+            _agent_sid = getattr(agent, "session_id", "") or sid
+            _perf = _STREAM_PERF.end_turn(_agent_sid)
+            if _perf:
+                payload["stream_perf"] = _perf
+            with _AGENT_TO_UI_LOCK:
+                _AGENT_TO_UI.pop(_agent_sid, None)
             if last_reasoning:
                 payload["reasoning"] = last_reasoning
             if status_note:
