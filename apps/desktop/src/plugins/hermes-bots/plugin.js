@@ -91,11 +91,16 @@ const ID = 'hermes-bots'
  *  opens and, on its rising edge, yields the center to the chat. */
 const BOTS_HOME_PANE_ID = `plugin-workspace:${ID}:home`
 const ROSTER_KEY = [ID, 'roster']
+const ROSTER_VISIBLE_REFRESH_MS = 5000
+const ROSTER_BACKGROUND_REFRESH_MS = 30000
 // Bounded retries. `retry: true` keeps React Query in isLoading until the
 // first success, so a stalled profiles.list (live state.db write lock, SSH
-// flap) leaves the Bots sidebar on a spinner with no error card. The 5s
-// refetchInterval and the gateway-open effect already recover drops.
+// flap) leaves the Bots sidebar on a spinner with no error card. The adaptive
+// refetch interval and the gateway-open effect already recover drops.
 const ROSTER_QUERY_RETRY = 2
+const ROSTER_SNAPSHOT_KEY = 'roster-snapshot-v1'
+const ROSTER_SNAPSHOT_MAX_CONNECTIONS = 8
+const ROSTER_SNAPSHOT_MAX_ROWS = 256
 const ROUTINES_KEY = [ID, 'routines']
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const BOT_META_V1_KEY = 'bot-meta'
@@ -105,6 +110,10 @@ let botMetaV2Active = false
 let botMetaV2Commit = Promise.resolve()
 const migratedLocalRoutes = new Map()
 
+function rosterRefreshInterval(paneVisible) {
+  return paneVisible ? ROSTER_VISIBLE_REFRESH_MS : ROSTER_BACKGROUND_REFRESH_MS
+}
+
 /** Captured in register() so components can reach plugin storage. */
 let pluginCtx = null
 
@@ -113,6 +122,10 @@ const $lastRoster = atom([])
 
 /** Last source inventory returned by the desktop-wide agent roster. */
 const $lastSources = atom([])
+let rosterSnapshotCache = { version: 1, entries: {} }
+let rosterSnapshotCommit = Promise.resolve()
+let rosterSnapshotReady = Promise.resolve(false)
+const coldRosterConnections = new Set()
 
 /** Bots with chat activity the user hasn't seen yet (connectionId::profile -> true).
  *  Fed by the roster poll's activity watermark, so it catches EVERY
@@ -4676,11 +4689,220 @@ function PetTab({ image, onImage }) {
  *  Gates every SOUL.md protocol append below. */
 let serverInjectsProtocol = false
 
+function rosterSnapshotConnectionId() {
+  return String(
+    host.state.connectionId?.get?.() ||
+    (typeof host.activeConnectionId === 'function' ? host.activeConnectionId() : '') ||
+    'local'
+  ).trim() || 'local'
+}
+
+function boundedRosterText(value, limit = 512) {
+  return typeof value === 'string' ? value.slice(0, limit) : undefined
+}
+
+/** Persist only what can paint a bot row. Session ids, previews, activity,
+ *  prompt data, and canonical-chat pointers deliberately stay server-owned. */
+function compactRosterProfile(profile) {
+  const name = boundedRosterText(profile?.name, 64)?.trim()
+
+  if (!name) {
+    return null
+  }
+
+  const compact = { name }
+  const strings = {
+    display_name: 160,
+    description: 1024,
+    connectionId: 160,
+    connectionLabel: 160,
+    connectionKind: 32,
+    targetProfile: 64,
+    handle: 160,
+    title: 160,
+    sourceError: 512
+  }
+
+  for (const [key, limit] of Object.entries(strings)) {
+    const value = boundedRosterText(profile?.[key], limit)
+
+    if (value !== undefined) {
+      compact[key] = value
+    }
+  }
+
+  for (const key of ['has_avatar', 'sourceScoped', 'remoteSource', 'sourceMissing', 'sourceReachable']) {
+    if (typeof profile?.[key] === 'boolean') {
+      compact[key] = profile[key]
+    }
+  }
+
+  const route = profile?.route
+
+  if (route && typeof route === 'object') {
+    const connectionId = boundedRosterText(route.connectionId, 160)?.trim()
+    const routeProfile = boundedRosterText(route.profile, 64)?.trim()
+
+    if (connectionId && routeProfile) {
+      compact.route = {
+        connectionId,
+        mode: route.mode === 'local' ? 'local' : 'remote',
+        profile: routeProfile,
+        targetProfile: boundedRosterText(route.targetProfile, 64)?.trim() || routeProfile
+      }
+    }
+  }
+
+  return compact
+}
+
+function compactRosterSource(source) {
+  const connectionId = boundedRosterText(source?.connectionId, 160)?.trim()
+
+  if (!connectionId) {
+    return null
+  }
+
+  return {
+    connectionId,
+    kind: boundedRosterText(source?.kind, 32) || 'remote',
+    label: boundedRosterText(source?.label, 160) || connectionId,
+    ...(typeof source?.reachable === 'boolean' ? { reachable: source.reachable } : {}),
+    ...(source?.error ? { error: boundedRosterText(source.error, 512) } : {})
+  }
+}
+
+function normalizeRosterSnapshot(value) {
+  const entries = value?.version === 1 && value?.entries && typeof value.entries === 'object'
+    ? value.entries
+    : {}
+  const normalized = {}
+
+  for (const [connectionId, entry] of Object.entries(entries).slice(-ROSTER_SNAPSHOT_MAX_CONNECTIONS)) {
+    const profiles = (Array.isArray(entry?.profiles) ? entry.profiles : [])
+      .slice(0, ROSTER_SNAPSHOT_MAX_ROWS)
+      .map(compactRosterProfile)
+      .filter(Boolean)
+    const sources = (Array.isArray(entry?.sources) ? entry.sources : [])
+      .slice(0, ROSTER_SNAPSHOT_MAX_CONNECTIONS)
+      .map(compactRosterSource)
+      .filter(Boolean)
+
+    if (profiles.length) {
+      normalized[String(connectionId)] = {
+        profiles,
+        sources,
+        fetchedAt: Math.max(0, Number(entry?.fetchedAt || 0))
+      }
+    }
+  }
+
+  return { version: 1, entries: normalized }
+}
+
+async function hydrateRosterSnapshot(storage = pluginCtx?.storage) {
+  let stored = null
+
+  try {
+    stored = await storage?.get?.(ROSTER_SNAPSHOT_KEY)
+  } catch {
+    return false
+  }
+
+  rosterSnapshotCache = normalizeRosterSnapshot(stored)
+  const entry = rosterSnapshotCache.entries[rosterSnapshotConnectionId()]
+
+  if (!entry?.profiles?.length || $lastRoster.get().length) {
+    return false
+  }
+
+  $lastRoster.set(entry.profiles)
+  $lastSources.set(entry.sources || [])
+  // This is enough to paint and restore presentation state. Live authority is
+  // still refreshed immediately by useRoster; cached rows never create or pin
+  // a canonical session.
+  $rosterHydrated.set(true)
+
+  return true
+}
+
+function persistRosterSnapshot(connectionId, profiles, sources, fetchedAt, storage = pluginCtx?.storage) {
+  const key = String(connectionId || 'local').trim() || 'local'
+  const compactProfiles = (Array.isArray(profiles) ? profiles : [])
+    .slice(0, ROSTER_SNAPSHOT_MAX_ROWS)
+    .map(compactRosterProfile)
+    .filter(Boolean)
+
+  if (!compactProfiles.length || typeof storage?.set !== 'function') {
+    return Promise.resolve(false)
+  }
+
+  const compactSources = (Array.isArray(sources) ? sources : [])
+    .slice(0, ROSTER_SNAPSHOT_MAX_CONNECTIONS)
+    .map(compactRosterSource)
+    .filter(Boolean)
+
+  const commit = rosterSnapshotCommit.then(() => rosterSnapshotReady).then(async () => {
+    const entries = { ...(rosterSnapshotCache.entries || {}) }
+    entries[key] = {
+      profiles: compactProfiles,
+      sources: compactSources,
+      fetchedAt: Math.max(0, Number(fetchedAt || Date.now()))
+    }
+
+    const newest = Object.entries(entries)
+      .sort(([, left], [, right]) => Number(left?.fetchedAt || 0) - Number(right?.fetchedAt || 0))
+      .slice(-ROSTER_SNAPSHOT_MAX_CONNECTIONS)
+
+    rosterSnapshotCache = { version: 1, entries: Object.fromEntries(newest) }
+    await storage.set(ROSTER_SNAPSHOT_KEY, rosterSnapshotCache)
+    return true
+  })
+
+  rosterSnapshotCommit = commit.catch(() => false)
+  return commit.catch(() => false)
+}
+
+function publishColdRosterSnapshot(queryKey, response, fetchedAt) {
+  if (!Array.isArray(response?.profiles)) {
+    return false
+  }
+
+  queryClient.setQueryData(queryKey, {
+    ...(response && typeof response === 'object' ? response : {}),
+    partial: true,
+    fetchedAt
+  })
+
+  return true
+}
+
+async function publishColdRosterOnce(activeBot, activeConnectionId, queryKey, fetchedAt, request = requestForBot) {
+  const connectionId = String(activeConnectionId || 'local')
+
+  if (coldRosterConnections.has(connectionId)) {
+    return false
+  }
+
+  coldRosterConnections.add(connectionId)
+
+  try {
+    const light = await request(activeBot, 'profiles.list', { include_sessions: false })
+    serverInjectsProtocol = Boolean(light?.bot_mode_protocol)
+    return publishColdRosterSnapshot(queryKey, light, fetchedAt)
+  } catch {
+    // The rich request owns retries and the terminal error state.
+    return false
+  }
+}
+
 function useRoster() {
   const activeConnectionId = useValue(host.state.connectionId)
+  const paneVisible = useValue($botsPaneVisible)
+  const queryKey = [...ROSTER_KEY, activeConnectionId]
 
   return useQuery({
-    queryKey: [...ROSTER_KEY, activeConnectionId],
+    queryKey,
     queryFn: async () => {
       // Stamp the ISSUE time on the snapshot: mergeServerMeta compares it
       // against each bot's last local meta write, and a fetch issued before
@@ -4696,16 +4918,20 @@ function useRoster() {
       // keep its configured friendly identity after activation (#89131).
       // Best-effort and feature-detected — a failed read keeps the last
       // good index rather than dropping identities mid-session.
-      if (typeof host.profileRoutes === 'function') {
-        try {
-          indexAliasRoutes(await host.profileRoutes())
-        } catch {
-          /* keep the previous alias index */
-        }
-      }
+      const aliasRoutes = typeof host.profileRoutes === 'function'
+        ? Promise.resolve(host.profileRoutes())
+            .then(routes => indexAliasRoutes(routes))
+            .catch(() => undefined)
+        : Promise.resolve()
       // Owner routing is ambient in the SDK now (post-#92731): requestForBot
       // resolves the active owner itself, no captured route needed here.
       const activeBot = { name: String(host.state.profile?.get?.() || 'default').trim() || 'default' }
+
+      // Publish a lightweight profile-only roster on the first query for each
+      // connection. Session/activity fields arrive from the rich request below.
+      await publishColdRosterOnce(activeBot, activeConnectionId, queryKey, issuedAt)
+
+      await aliasRoutes
       const local = await requestForBot(activeBot, 'profiles.list', {})
       // Newer backends inject the teammate-messaging protocol into every
       // session's system prompt (agent.bot_mode_protocol) — SOUL.md must not
@@ -4737,8 +4963,10 @@ function useRoster() {
 
       return { ...(local && typeof local === 'object' ? local : {}), fetchedAt: issuedAt }
     },
-    refetchInterval: 5000,
-    staleTime: 5000,
+    // Rich profiles.list reads every profile's state database. Keep the live
+    // 5s roster while the Bots pane is visible and back off while it is hidden.
+    refetchInterval: rosterRefreshInterval(paneVisible),
+    staleTime: rosterRefreshInterval(paneVisible),
     retry: ROSTER_QUERY_RETRY,
     retryDelay: attempt => Math.min(15000, 1000 * 2 ** attempt)
   })
@@ -14824,6 +15052,7 @@ function BotsPane() {
   const gatewayState = useValue(host.state.gateway)
   const gatewayUp = gatewayState === 'open'
   const activeProfile = (useValue(host.state.profile) || 'default').trim() || 'default'
+  const activeConnectionId = useValue(host.state.connectionId)
   const [createOpen, setCreateOpen] = useState(false)
   const [groupCreateOpen, setGroupCreateOpen] = useState(false)
   const [editing, setEditing] = useState(null)
@@ -14846,6 +15075,7 @@ function BotsPane() {
   const groupNeedsYou = useValue($groupNeedsYou)
   const groupRooms = useValue($groupChats)
   const rememberedSources = useValue($lastSources)
+  const rememberedRoster = useValue($lastRoster)
   const rosterHydrated = useValue($rosterHydrated)
   const selectionHydrated = useValue($selectedRosterHydrated)
   const selectedRosterKey = useValue($selectedRosterKey)
@@ -14875,7 +15105,7 @@ function BotsPane() {
   // waking from sleep fail transiently. Render the last good snapshot with
   // a notice; the full error card is reserved for "never had a roster".
   const live = Array.isArray(data?.profiles) ? data.profiles : null
-  const source = live ?? (error ? $lastRoster.get() : [])
+  const source = live ?? rememberedRoster
   const sourceSnapshot = Array.isArray(data?.sources) ? data.sources : rememberedSources
   const sourceWithSelectedOwner = selectionHydrated && rosterHydrated
     ? rosterWithSelectedOwner(source, sourceSnapshot, selectedRosterKey)
@@ -15025,8 +15255,17 @@ function BotsPane() {
     // writes must settle after render: BotsHomeView subscribes to the same
     // atoms, so publishing here used to update it while BotsPane was rendering.
     $lastRoster.set(roster.filter(row => !row?.ghost))
+    const durableRoster = $lastRoster.get()
     if (Array.isArray(data?.sources)) {
       $lastSources.set(data.sources)
+    }
+    if (!data?.partial) {
+      void persistRosterSnapshot(
+        activeConnectionId,
+        durableRoster,
+        Array.isArray(data?.sources) ? data.sources : sourceSnapshot,
+        data?.fetchedAt
+      )
     }
     mergeServerMeta(activeSourceRoster, data?.fetchedAt || 0)
     pullServerAvatars(activeSourceRoster)
@@ -15035,7 +15274,7 @@ function BotsPane() {
     // React Query owns the stable server snapshot; derived arrays intentionally
     // follow that snapshot rather than retriggering on their own atom writes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data])
+  }, [data, activeConnectionId])
 
   // The roster has ANSWERED once data or a terminal error exists — that, not
   // row count, is what lets the home stop showing its loading state (an empty
@@ -15607,6 +15846,9 @@ export default {
   description: 'Bot Mode — a one-chat-per-agent roster with avatars, routines, group chats, and bot-to-bot messaging. Ships with the app; disable here if unwanted.',
   register(ctx) {
     pluginCtx = ctx
+    // Paint a bounded presentation-only snapshot while the live roster starts.
+    // The immediate profiles.list refresh remains authoritative.
+    rosterSnapshotReady = hydrateRosterSnapshot(ctx.storage).catch(() => false)
     groupChatSyncDisposed = false
     startFaceClock()
     // The cross-connection relay rides every gateway socket this Desktop

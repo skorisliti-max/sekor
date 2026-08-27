@@ -41,6 +41,7 @@ function load({ focusedStoredSessionId = null, paneVisibility = true, openWorksp
   const notifications = []
   const requests = []
   const invalidations = []
+  const queryWrites = []
   const sessionOpens = []
   const workspaceScopes = []
   const paneVisible = new Map()
@@ -108,7 +109,10 @@ function load({ focusedStoredSessionId = null, paneVisibility = true, openWorksp
     COMPOSER_AREAS: { middleware: 'middleware' },
     document: { getElementById: () => null, createElement: () => ({}), head: { appendChild: () => undefined } },
     host,
-    queryClient: { invalidateQueries: params => invalidations.push(params) },
+    queryClient: {
+      invalidateQueries: params => invalidations.push(params),
+      setQueryData: (key, value) => queryWrites.push({ key, value })
+    },
     navigator: { clipboard: { writeText: async () => undefined } },
     sdk: new Proxy({}, { get: () => undefined })
   }
@@ -127,6 +131,13 @@ globalThis.__home = {
   ghostRosterOwner,
   rosterWithSelectedOwner,
   reconcileRosterSelection,
+  rosterRefreshInterval,
+  publishColdRosterSnapshot,
+  publishColdRosterOnce,
+  compactRosterProfile,
+  normalizeRosterSnapshot,
+  hydrateRosterSnapshot,
+  persistRosterSnapshot,
   saveSelectedRosterBot,
   clearSelectedRosterBot,
   clearSelectedRosterKey,
@@ -170,6 +181,7 @@ globalThis.__home = {
     notifications,
     opened,
     paneVisible,
+    queryWrites,
     requests,
     sessionOpens,
     workspaceScopes
@@ -320,6 +332,100 @@ test('nothing is selected before the roster has answered', () => {
   t.reconcileRosterSelection([{ connectionId: 'local', name: 'writer' }], [], {})
 
   assert.equal(t.$selectedRosterKey.get(), '', 'a pending roster must not seat a selection it may have to revoke')
+})
+
+test('cold roster publishes lightweight rows before rich session data arrives', () => {
+  const t = load()
+  const key = ['hermes-bots', 'roster', 'local']
+  const light = { profiles: [{ name: 'writer' }, { name: 'coder' }], bot_mode_protocol: true }
+
+  assert.equal(t.publishColdRosterSnapshot(key, light, 1234), true)
+  assert.deepEqual(t.queryWrites[0].key, key)
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(t.queryWrites[0].value)),
+    {
+      profiles: [{ name: 'writer' }, { name: 'coder' }],
+      bot_mode_protocol: true,
+      partial: true,
+      fetchedAt: 1234
+    }
+  )
+  assert.equal('partial' in light, false, 'the gateway response is not mutated')
+})
+
+test('cold roster skips session scans once per connection before rich hydration', async () => {
+  const t = load()
+  const calls = []
+  const request = async (bot, method, params) => {
+    calls.push({ bot, method, params })
+    return { profiles: [{ name: 'writer' }] }
+  }
+  const key = ['hermes-bots', 'roster', 'local']
+
+  assert.equal(await t.publishColdRosterOnce({ name: 'default' }, 'local', key, 1234, request), true)
+  assert.equal(await t.publishColdRosterOnce({ name: 'default' }, 'local', key, 1235, request), false)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    bot: { name: 'default' },
+    method: 'profiles.list',
+    params: { include_sessions: false }
+  }])
+})
+
+test('persisted roster snapshots keep paint data but never session identity or previews', async () => {
+  const t = load()
+  const writes = []
+  const storage = { set: async (key, value) => writes.push({ key, value }) }
+  const row = {
+    name: 'writer',
+    display_name: 'Writer',
+    description: 'Drafts things',
+    connectionId: 'local',
+    sourceScoped: true,
+    canonical_session: { id: 'must-not-persist', preview: 'private text' },
+    last_session: { id: 'also-no', preview: 'more private text' },
+    ui_meta: { 'hermes-bots': { chat: 'legacy-pointer' } }
+  }
+
+  await t.persistRosterSnapshot('local', [row], [], 1234, storage)
+
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].key, 'roster-snapshot-v1')
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(writes[0].value.entries.local.profiles)),
+    [{
+      name: 'writer',
+      display_name: 'Writer',
+      description: 'Drafts things',
+      connectionId: 'local',
+      sourceScoped: true
+    }]
+  )
+})
+
+test('cold launch hydrates cached bot rows without waiting for profiles.list', async () => {
+  const t = load()
+  const stored = {
+    version: 1,
+    entries: {
+      local: {
+        profiles: [{ name: 'writer', display_name: 'Writer', canonical_session: { id: 'stale' } }],
+        sources: [{ connectionId: 'local', kind: 'local', label: 'This device', reachable: true }],
+        fetchedAt: 1234
+      }
+    }
+  }
+
+  assert.equal(await t.hydrateRosterSnapshot({ get: async () => stored }), true)
+  assert.deepEqual(JSON.parse(JSON.stringify(t.$lastRoster.get())), [{ name: 'writer', display_name: 'Writer' }])
+  assert.equal(t.$rosterHydrated.get(), true)
+  assert.equal(t.requests.length, 0, 'snapshot hydration is renderer-only and performs no gateway RPC')
+})
+
+test('roster refresh stays live while visible and backs off while hidden', () => {
+  const t = load()
+
+  assert.equal(t.rosterRefreshInterval(true), 5000)
+  assert.equal(t.rosterRefreshInterval(false), 30000)
 })
 
 test('a hidden bot is not auto-selected', () => {
