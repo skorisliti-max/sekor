@@ -259,7 +259,6 @@ _KEY_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 def _is_word_start(s: str, i: int) -> bool:
     """True if position ``i`` in ``s`` begins a word (not mid-word)."""
     if i == 0:
@@ -313,6 +312,25 @@ def _key_has_secret_keyword(key: str) -> bool:
     for m in _KEY_KEYWORD_RE.finditer(key):
         if _is_word_start(key, m.start()) and _is_word_end(key, m.end()):
             return True
+    return False
+
+
+def _is_known_benign_assignment(key: str, value: str) -> bool:
+    """Recognize narrow technical assignments that only resemble credentials.
+
+    Unknown token/key values stay fail-closed regardless of length or shape.
+    These exemptions cover concrete noncredential conventions rather than
+    trying to infer that an arbitrary value is safe.
+    """
+    normalized_key = key.strip('"\'').casefold()
+    normalized_value = value.casefold()
+    if (normalized_key, normalized_value) in {
+        ("identity_token", "bailu"),
+        ("per_layer_token_embd.weight", "cpu"),
+        ("runtime.token", "local"),
+        ("token", "cpu"),
+    }:
+        return True
     return False
 
 # JSON field patterns: "apiKey": "value", "token": "value", etc.
@@ -859,6 +877,8 @@ def redact_sensitive_text(
                 # embedded matching inside the helper.
                 if not _key_has_secret_keyword(name):
                     return m.group(0)
+                if _is_known_benign_assignment(name, value):
+                    return m.group(0)
                 return f"{name}={quote}{_mask_token(value)}{quote}"
             text = _ENV_ASSIGN_RE.sub(_redact_env, text)
             # Lowercase env names (``openai_key=…``). Skip URLs — the query
@@ -894,6 +914,8 @@ def redact_sensitive_text(
                 # not a leaked secret value.
                 if _ENV_LOOKUP_VALUE_RE.match(value):
                     return m.group(0)
+                if _is_known_benign_assignment(key, value):
+                    return m.group(0)
                 return f'{key}: "{_mask_token(value)}"'
             text = _JSON_FIELD_RE.sub(_redact_json, text)
 
@@ -912,6 +934,8 @@ def redact_sensitive_text(
                 # ``Secretary: J.Smith`` / ``tokenizer: cl100k_base`` are
                 # document text, not credentials (nearai/ironclaw#6129).
                 if not _key_has_secret_keyword(key):
+                    return m.group(0)
+                if _is_known_benign_assignment(key, value):
                     return m.group(0)
                 return f"{key}{sep}{_mask_token(value)}"
             text = _YAML_ASSIGN_RE.sub(_redact_yaml, text)

@@ -100,6 +100,41 @@ class TestEnvAssignments:
         result = redact_sensitive_text(text)
         assert result == text
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            'IDENTITY_TOKEN="bailu"',
+            "--override-tensor per_layer_token_embd.weight=CPU",
+            'runtime.token="local"',
+            '{"token": "CPU"}',
+            "token: CPU",
+        ],
+    )
+    def test_ambiguous_key_preserves_obviously_noncredential_value(self, text):
+        assert redact_sensitive_text(text, force=True) == text
+
+    @pytest.mark.parametrize(
+        "text, cleartext",
+        [
+            ("PASSWORD=hunter2", "hunter2"),
+            ("SECRET_TOKEN=bailu", "bailu"),
+            ("id_token=local", "local"),
+            ("CUSTOM_TOKEN=opaqueValue123456789", "opaqueValue123456789"),
+            ('{"token": "opaqueValue123456789"}', "opaqueValue123456789"),
+            ('{"key_material": "CPU"}', "CPU"),
+            ('{"bearer": "local"}', "local"),
+            ("token_embd_api_key=CPU", "CPU"),
+            ("secret.token_embd.password: CPU", "CPU"),
+            ("TOKEN=" + "sk-" + "a" * 30, "a" * 20),
+            ("TOKEN=abc", "abc"),
+            ('{"token": "aaaa"}', "aaaa"),
+            ("token: letmein", "letmein"),
+            ("token: 1111", "1111"),
+        ],
+    )
+    def test_unknown_credential_assignment_values_still_redact(self, text, cleartext):
+        assert cleartext not in redact_sensitive_text(text, force=True)
+
 
 
 
