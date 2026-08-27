@@ -5625,6 +5625,33 @@ function botRosterMeta(bot, metaByName) {
   return own
 }
 
+/** Group Chat transcript speaker meta (#96432). Owner-aware: a source-qualified
+ *  line looks up the matched member via botRosterMeta, never `allMeta[name]`
+ *  and never `null` just because `entry.from.source` is set. */
+function groupTranscriptSpeakerMeta(entry, members, allMeta) {
+  if (!entry?.from || entry.from.kind === 'user') {
+    return null
+  }
+
+  const member =
+    (Array.isArray(members) ? members : []).find(bot =>
+      bot.name === entry.from.name &&
+      (entry.from.source
+        ? (bot.connectionLabel || bot.connectionId) === entry.from.source
+        : !bot.remoteSource)
+    ) || null
+
+  if (member) {
+    return botRosterMeta(member, allMeta)
+  }
+
+  if (entry.from.source) {
+    return null
+  }
+
+  return allMeta?.[entry.from.name] || null
+}
+
 function showsHandle(name, meta, bot) {
   const display = displayName({ name }, meta)
   return Boolean(name && display.toLowerCase() !== botHandle(name, bot).toLowerCase())
@@ -13685,11 +13712,6 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
   // One log entry, rendered exactly as before conversation folding existed.
   const renderEntry = (entry, index) => {
                   const isUser = entry.from.kind === 'user'
-                  const meta = isUser || entry.from.source ? null : allMeta[entry.from.name]
-                  // Match this speaker back to its member descriptor so display
-                  // names and disambiguating handles come from the roster (the
-                  // primary "default" profile renders as Hermes, remote dupes
-                  // carry their @name-device handle) instead of raw profile ids.
                   const member = isUser
                     ? null
                     : members.find(b =>
@@ -13698,6 +13720,7 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
                           ? (b.connectionLabel || b.connectionId) === entry.from.source
                           : !b.remoteSource)
                       ) || null
+                  const meta = groupTranscriptSpeakerMeta(entry, members, allMeta)
                   const display = isUser ? 'You' : displayName(member || { name: entry.from.name }, meta)
                   const entryKey = `${entry.at}:${index}`
                   const revealed = !isUser && revealedSpeaker === entryKey
@@ -13710,8 +13733,7 @@ function GroupChatWorkspace({ group, members, onBack, visible = true }) {
                       : display
                   // Speaker avatar: same appearance pipeline as the roster
                   // (custom image/pet, else deterministic shape+color face).
-                  // Remote speakers have no local meta and get the
-                  // deterministic face for their name — stable per bot.
+                  // Source-qualified speakers use owner-aware meta (#96432).
                   const { shape, color, image } = isUser
                     ? { shape: null, color: null, image: null }
                     : botAppearance(entry.from.name, meta)
