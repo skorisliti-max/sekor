@@ -5843,6 +5843,7 @@ function createCanonicalChat(owner, { kickoff = false, openingStillCurrent = nul
     const res = await requestForBot(bot, 'session.create', {
       profile: backendTargetProfile(route, name),
       title: CANONICAL_CHAT_TITLE,
+      preserve_running_on_disconnect: true,
       // Always born hidden from the global sidebar — Bot Mode sessions are
       // plugin-owned. Core applies this via the generic `hidden` flag
       // (deferred as pending_hidden until the row exists); older gateways
@@ -5926,7 +5927,11 @@ function createCanonicalChat(owner, { kickoff = false, openingStillCurrent = nul
         await new Promise(resolve => window.setTimeout(resolve, 400))
 
         try {
-          await requestForBot(bot, 'prompt.submit', { session_id: runtime, text: 'Hey, tell me about yourself!' })
+          await requestForBot(bot, 'prompt.submit', {
+            session_id: runtime,
+            text: 'Hey, tell me about yourself!',
+            preserve_running_on_disconnect: true
+          })
 
           if (!opened && sid && typeof host.openSession === 'function' && canNavigate()) {
             await host.openSession(sid, {
@@ -7372,7 +7377,8 @@ async function ensureGroupChatSession(group, member) {
       const res = await requestForBot(member, 'session.resume', {
         session_id: target,
         profile: member.name,
-        omit_messages: true
+        omit_messages: true,
+        preserve_running_on_disconnect: true
       })
 
       if (res?.session_id) {
@@ -7400,6 +7406,7 @@ async function ensureGroupChatSession(group, member) {
   const created = await requestForBot(member, 'session.create', {
     profile: member.name,
     title,
+    preserve_running_on_disconnect: true,
     // Room member sessions are plumbing — always hidden from the sidebar.
     hidden: true
   })
@@ -7481,7 +7488,11 @@ async function retainGroupTurnRoute(member) {
  *  the poll loop keeps a live fallback target. */
 async function submitGroupTurnPrompt(member, runtime, stored, text) {
   try {
-    await requestForBot(member, 'prompt.submit', { session_id: runtime, text })
+    await requestForBot(member, 'prompt.submit', {
+      session_id: runtime,
+      text,
+      preserve_running_on_disconnect: true
+    })
 
     return runtime
   } catch (error) {
@@ -7492,7 +7503,8 @@ async function submitGroupTurnPrompt(member, runtime, stored, text) {
     const res = await requestForBot(member, 'session.resume', {
       session_id: stored,
       profile: member.name,
-      omit_messages: true
+      omit_messages: true,
+      preserve_running_on_disconnect: true
     })
     const fresh = res?.session_id
 
@@ -7500,7 +7512,11 @@ async function submitGroupTurnPrompt(member, runtime, stored, text) {
       throw error
     }
 
-    await requestForBot(member, 'prompt.submit', { session_id: fresh, text })
+    await requestForBot(member, 'prompt.submit', {
+      session_id: fresh,
+      text,
+      preserve_running_on_disconnect: true
+    })
 
     return fresh
   }
@@ -7693,7 +7709,8 @@ async function runGroupChatMemberTurnLeased(group, member, prompt, thread, image
   try {
     const pre = await requestForBot(member, 'session.resume', {
       session_id: stored || runtime,
-      profile: member.name
+      profile: member.name,
+      preserve_running_on_disconnect: true
     })
     before = Array.isArray(pre?.messages) ? pre.messages.length : pre?.message_count || 0
   } catch {
@@ -7777,7 +7794,8 @@ async function runGroupChatMemberTurnLeased(group, member, prompt, thread, image
     try {
       state = await requestForBot(member, 'session.resume', {
         session_id: stored || liveRuntime,
-        profile: member.name
+        profile: member.name,
+        preserve_running_on_disconnect: true
       })
     } catch {
       continue
@@ -7852,7 +7870,8 @@ async function harvestStrandedGroupReply(group, member) {
     const stored = room.sessions?.[memberKey]
     state = await requestForBot(member, 'session.resume', {
       session_id: stored || `Group: ${room.roomId || group}`,
-      profile: member.name
+      profile: member.name,
+      preserve_running_on_disconnect: true
     })
   } catch {
     return // source unreachable — leave the marker for the next boundary

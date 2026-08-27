@@ -81,6 +81,28 @@ test('New Agent creation (kickoff: true) still sends the one intro turn', async 
   ])
 })
 
+test('canonical Bot Chat asks the backend to preserve a running turn across detach', async () => {
+  let createParams = null
+  const runtime = loadCanonicalCreation({
+    openSession: async () => undefined,
+    request: async (method, params) => {
+      if (method === 'session.create') {
+        createParams = params
+        return { stored_session_id: 'stored-1', session_id: 'runtime-1' }
+      }
+      return {}
+    }
+  })
+
+  await runtime.createCanonicalChat('ops')
+  assert.deepEqual(JSON.parse(JSON.stringify(createParams)), {
+    hidden: true,
+    preserve_running_on_disconnect: true,
+    profile: 'ops',
+    title: 'Bot Chat'
+  })
+})
+
 test('compatibility: navigation retries after kickoff when eager title persistence is unavailable', async () => {
   const events = []
   let attempts = 0
