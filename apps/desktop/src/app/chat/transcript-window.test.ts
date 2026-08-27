@@ -24,6 +24,14 @@ const transcript = (count: number, chars: number): ChatMessage[] =>
   Array.from({ length: count }, (_, i) => message(`m-${i}`, chars))
 
 describe('selectTranscriptWindow', () => {
+  it('keeps the runtime page below the demonstrated crash-shape weight', () => {
+    expect(TRANSCRIPT_WINDOW_BUDGET).toBe(1_200)
+
+    const crashShape = transcript(40, RENDER_WEIGHT_CHARS * 57)
+
+    expect(selectTranscriptWindow(crashShape).windowed).toBe(true)
+  })
+
   it('does not window a transcript that fits the budget', () => {
     const messages = transcript(50, 100)
 
@@ -48,10 +56,11 @@ describe('selectTranscriptWindow', () => {
 
   it('keeps far MORE messages when they are light than when they are heavy', () => {
     // The contract is weight, not count: a message-count cap would treat these
-    // two identically. 500 tiny messages are cheaper than 500 tool results, so
-    // many more of them survive the same budget.
-    const light = selectTranscriptWindow(transcript(500, 20))
-    const heavy = selectTranscriptWindow(transcript(500, RENDER_WEIGHT_CHARS * 40))
+    // two identically. Tiny messages are cheaper than tool results, so many
+    // more of them survive the same budget. The fixture exceeds the enlarged
+    // local history budget in both shapes.
+    const light = selectTranscriptWindow(transcript(4_000, 20))
+    const heavy = selectTranscriptWindow(transcript(4_000, RENDER_WEIGHT_CHARS * 40))
 
     expect(light.messages.length).toBeGreaterThan(heavy.messages.length * 10)
   })

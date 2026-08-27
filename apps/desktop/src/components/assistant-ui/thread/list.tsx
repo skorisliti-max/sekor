@@ -57,13 +57,16 @@ export type MessageGroup = { id: string; weight: number } & (
 // a virtualizer — pure rendering, never touches scrollTop, so it can't fight
 // use-stick-to-bottom (the single scroll owner).
 //
-// 600 units ≈ 10-20 agentic turns on measured real sessions (a tool-heavy turn
-// prices at 30-90, a plain exchange at 5-10), and a whole session of ordinary
-// work now fits one page instead of paging three times to reach its start.
+// 3600 paint units ≈ 60-120 agentic turns on measured real sessions (a
+// tool-heavy turn prices at 30-90, a plain exchange at 5-10), giving long
+// coding sessions about six times the default visible history. This paint
+// budget is intentionally separate from the smaller store payload budget:
+// collapsed tool output may mount cheaply while remaining expensive for the
+// assistant-ui repository to normalize.
 // What the DOM can hold is bounded above by the store window regardless
 // (TRANSCRIPT_WINDOW_BUDGET), so this cannot admit more than one window's
 // content.
-const RENDER_BUDGET = 600
+const RENDER_BUDGET = 3_600
 // Every mounted transcript list registers here (see the mount effect). The
 // budget above is sized for ONE full-height pane; a grid split shows several
 // panes at once, each a fraction of the screen — yet each was still mounting
@@ -106,8 +109,9 @@ export const transcriptPaneBudget = (mountedPanes: number, hidden: boolean): num
     ? HIDDEN_TRANSCRIPT_RENDER_BUDGET
     : Math.max(Math.ceil(RENDER_BUDGET / Math.max(1, mountedPanes)), RENDER_BUDGET / 4)
 // Units the backfill adds per committed step (see the backfill effect). ~8-15
-// ordinary turns or 1-2 tool-heavy ones per frame — big enough to fill a page
-// in ~10 frames, small enough that no single commit approaches a frame budget.
+// ordinary turns or 1-2 tool-heavy ones per frame — enough visible progress
+// while keeping each commit bounded. A full single-pane page can take about 60
+// frames at the 3600-unit budget.
 const BACKFILL_STEP = 60
 
 // Browsers may quantize a requested scrollTop to a nearby device-pixel
@@ -475,12 +479,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // (budget > paneBudget) never re-enter here.
   //
   // In BOUNDED STEPS, not one jump to the full budget. A transition render is
-  // interruptible but its COMMIT is not, and one 20→600 step commits every
-  // backfilled turn at once — measured as a 780ms uninterruptible frame when
-  // the session was revealed while other tiles streamed (the flushes kept
-  // interrupting the transition, which finally landed whole, seconds later,
-  // mid-stream). Each step commits at most BACKFILL_STEP units (~40-80ms);
-  // the effect re-arms off the committed budget, so steps pace one per frame.
+  // interruptible but its COMMIT is not, and the previous one-shot 20→600
+  // implementation committed every backfilled turn at once — measured as a
+  // 780ms uninterruptible frame when the session was revealed while other tiles
+  // streamed (the flushes kept interrupting the transition, which finally
+  // landed whole, seconds later, mid-stream). Each step commits at most
+  // BACKFILL_STEP units (~40-80ms); the effect re-arms off the committed budget,
+  // so steps pace one per frame.
   useEffect(() => {
     if (renderBudget >= paneBudget) {
       return
