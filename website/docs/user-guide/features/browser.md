@@ -168,9 +168,19 @@ as *you*, with your existing logins and cookies:
 # ~/.hermes/config.yaml
 browser:
   use_real_profile: true
+  # Optional explicit pin: chrome | edge | brave | chromium
+  # Leave empty to follow the OS default browser.
+  real_profile_browser: chrome
 ```
 
-When enabled, Hermes copies your default browser's **active** profile — the one
+`browser.real_profile_browser` is an explicit choice, not an installed-browser
+fallback. Use it when you want Hermes to snapshot Chrome, Edge, Brave, or
+Chromium while keeping Firefox or Safari as your OS default. Values are
+case-insensitive and whitespace is ignored. An empty value follows the OS
+default; an invalid value fails closed and lists the allowed values. Hermes never
+silently chooses the first installed Chromium browser.
+
+When enabled, Hermes copies the selected browser's **active** profile — the one
 you actually browse (`Local State → profile.last_used`), with its cookies, saved
 logins, and preferences — into a managed snapshot under
 `~/.hermes/browser-profile/<browser>/`, then drives that snapshot with its
@@ -206,9 +216,10 @@ losing unsaved tabs), then retries. If the profile is still locked after that
 to fully quit the browser — it won't loop or kill again on its own.
 :::
 
-- **Supported browsers:** Chrome, Edge, Brave, Chromium (whichever is your OS
-  default). A non-Chromium default (e.g. Firefox) fails closed with a clear
-  message rather than guessing.
+- **Supported browsers:** Chrome, Edge, Brave, Chromium. With an empty
+  `browser.real_profile_browser`, Hermes follows the OS default. A non-Chromium
+  default (e.g. Firefox) fails closed unless you explicitly pin one of the
+  supported browsers; Hermes never guesses.
 - **Works on any backend.** On a local backend it's automatic once the toggle
   is on. Under a **cloud** browser backend, the agent can still open a
   real-profile local session on demand via the `browser_exec` tool's `local`
@@ -217,7 +228,9 @@ to fully quit the browser — it won't loop or kill again on its own.
 - **Security framing:** this is a consent-gated convenience, not an isolation
   boundary. A page the agent visits runs with your real logins, so only enable
   it when you want the agent acting as you. Off by default.
-- **Desktop:** toggle it in **Settings → Browser → Use My Real Browser Profile**.
+- **Desktop:** toggle it in **Settings → Browser → Use My Real Browser Profile**,
+  then optionally choose **Real Profile Browser** next to it. **System default**
+  leaves the pin empty.
 
 ### Camofox local mode
 
