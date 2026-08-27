@@ -114,6 +114,27 @@ class TestDynamicSchemaBuilder:
         assert "supports both text-to-video" in desc
         assert "duration range: 1-15s" in desc
 
+    def test_full_fal_endpoint_uses_family_guidance(self, cfg_home, monkeypatch):
+        from plugins.video_gen.fal import FALVideoGenProvider
+        from tools.video_generation_tool import _build_dynamic_video_schema
+
+        monkeypatch.setenv("FAL_KEY", "test")
+        video_gen_registry.register_provider(FALVideoGenProvider())
+        _write_cfg(
+            cfg_home,
+            {
+                "video_gen": {
+                    "provider": "fal",
+                    "model": "blackforestlabs/flux-3/keyframes-to-video/draft",
+                }
+            },
+        )
+
+        desc = _build_dynamic_video_schema()["description"]
+        assert "FLUX 3 extras" in desc
+        assert "duration range: 5-20s" in desc
+        assert "duration range: 1-30s" not in desc
+
     def test_i2v_only_model_does_not_claim_text_to_video(self, cfg_home):
         """A dual-modality backend with an i2v-only active model must not
         contradict the model caveat with a 'supports both' line."""

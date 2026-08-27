@@ -21,10 +21,14 @@ Unified surface
 One tool covers the common cases - text-to-video, image-to-video, and
 reference-to-video - with a compact schema:
 
-    prompt                   text instruction (required)
-    image_url                drives image-to-video
+    prompt                   text instruction (required unless draft_cache_url)
+    image_url                drives image-to-video / first frame
+    end_image_url            optional last-frame still (FLUX 3 first/last)
+    keyframes                optional [{frame_index, image_url}, ...] (FLUX 3)
+    draft                    optional; FLUX 3 cheap preview (/draft)
+    draft_cache_url          optional; FLUX 3 draft-enhance of a prior draft
     reference_image_urls     list, up to provider-declared cap
-    duration                 seconds (provider clamps)
+    duration                 seconds (provider clamps; required for keyframes)
     aspect_ratio             "16:9" | "9:16" | "1:1" | ...
     resolution               "480p" | "540p" | "720p" | "1080p"
     negative_prompt          optional (Pixverse/Kling style)
@@ -97,6 +101,53 @@ VIDEO_GENERATE_SCHEMA: Dict[str, Any] = {
                     "`image` or `public_url` from prior Imagine results."
                 ),
             },
+            "end_image_url": {
+                "type": "string",
+                "description": (
+                    "Optional last-frame still. With image_url, FLUX 3 routes "
+                    "to first-last-frame-to-video instead of single-image i2v."
+                ),
+            },
+            "keyframes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "frame_index": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Frame position at 24fps. Must be unique and <= duration*24.",
+                        },
+                        "image_url": {
+                            "type": "string",
+                            "description": "Public HTTPS URL or data URL for the keyframe image.",
+                        },
+                    },
+                    "required": ["frame_index", "image_url"],
+                    "additionalProperties": False,
+                },
+                "minItems": 1,
+                "maxItems": 10,
+                "description": (
+                    "Optional FLUX 3 storyboard. 1-10 stills pinned at 24fps. "
+                    "Requires an explicit duration. Ignored by other families."
+                ),
+            },
+            "draft": {
+                "type": "boolean",
+                "description": (
+                    "Optional FLUX 3 cheap preview. Routes to the matching /draft "
+                    "endpoint. The result may include draft_cache_url for "
+                    "draft-enhance. Ignored by families without draft routes."
+                ),
+            },
+            "draft_cache_url": {
+                "type": "string",
+                "description": (
+                    "Optional FLUX 3 draft-enhance bundle URL from a prior "
+                    "draft result. Renders that exact shot at full quality."
+                ),
+            },
             "duration": {
                 "type": "integer",
                 "description": (
@@ -166,7 +217,6 @@ VIDEO_GENERATE_SCHEMA: Dict[str, Any] = {
                 ),
             },
         },
-        "required": ["prompt"],
     },
 }
 
@@ -318,9 +368,45 @@ def _normalize_reference_images(value: Any) -> Optional[List[str]]:
     return out or None
 
 
+def _normalize_keyframes_arg(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """Normalize keyframes without silently changing the requested modality."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value:
+        raise ValueError("keyframes must be a non-empty list")
+    if len(value) > 10:
+        raise ValueError("at most 10 keyframes are supported")
+
+    out: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("each keyframe must be an object with frame_index and image_url")
+        url = item.get("image_url") or item.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("each keyframe needs image_url")
+        try:
+            index = int(item.get("frame_index"))
+        except (TypeError, ValueError):
+            raise ValueError("each keyframe needs an integer frame_index") from None
+        if index < 0:
+            raise ValueError("frame_index must be >= 0")
+        if index in seen:
+            raise ValueError(f"duplicate keyframe frame_index {index}")
+        seen.add(index)
+        out.append({"frame_index": index, "image_url": url.strip()})
+    return out
+
+
 def _handle_video_generate(args: Dict[str, Any], **_kw: Any) -> str:
     prompt = (args.get("prompt") or "").strip()
     image_url = (args.get("image_url") or "").strip() or None
+    end_image_url = (args.get("end_image_url") or "").strip() or None
+    draft_cache_url = (args.get("draft_cache_url") or "").strip() or None
+    try:
+        keyframes = _normalize_keyframes_arg(args.get("keyframes"))
+    except ValueError as exc:
+        return tool_error(str(exc))
     reference_image_urls = _normalize_reference_images(args.get("reference_image_urls"))
     task_id = _kw.get("task_id")
 
@@ -333,6 +419,23 @@ def _handle_video_generate(args: Dict[str, Any], **_kw: Any) -> str:
         image_url, reference_image_urls, task_id)
     if confine_error is not None:
         return confine_error
+    if end_image_url:
+        _, confined_end, confine_error = _confine_source_images(
+            None, [end_image_url], task_id)
+        if confine_error is not None:
+            return confine_error
+        if confined_end:
+            end_image_url = confined_end[0]
+    if keyframes:
+        _, confined_kf, confine_error = _confine_source_images(
+            None, [frame["image_url"] for frame in keyframes], task_id)
+        if confine_error is not None:
+            return confine_error
+        if confined_kf and len(confined_kf) == len(keyframes):
+            keyframes = [
+                {"frame_index": frame["frame_index"], "image_url": url}
+                for frame, url in zip(keyframes, confined_kf)
+            ]
     duration = _coerce_int(args.get("duration"))
     aspect_ratio = (args.get("aspect_ratio") or DEFAULT_ASPECT_RATIO).strip() or DEFAULT_ASPECT_RATIO
     resolution = (args.get("resolution") or DEFAULT_RESOLUTION).strip() or DEFAULT_RESOLUTION
@@ -342,10 +445,9 @@ def _handle_video_generate(args: Dict[str, Any], **_kw: Any) -> str:
     upscale = _coerce_bool(args.get("upscale"))
     model_override = (args.get("model") or "").strip() or None
 
-    # Soft validation — providers do their own. Prompt is required by the
-    # schema; the backend may still accept image-only on its image-to-video
-    # endpoint but our surface always needs a prompt.
-    if not prompt:
+    # Soft validation — providers do their own. Prompt is required except
+    # for FLUX 3 draft-enhance, which only needs the prior draft_cache_url.
+    if not prompt and not draft_cache_url:
         return tool_error("prompt is required for video generation")
     if "operation" in args or "video_url" in args:
         return tool_error(
@@ -366,6 +468,10 @@ def _handle_video_generate(args: Dict[str, Any], **_kw: Any) -> str:
         "model": model,
         "_model_override_explicit": bool(model_override),
         "image_url": image_url,
+        "end_image_url": end_image_url,
+        "keyframes": keyframes,
+        "draft": _coerce_bool(args.get("draft")),
+        "draft_cache_url": draft_cache_url,
         "reference_image_urls": reference_image_urls,
         "duration": duration,
         "aspect_ratio": aspect_ratio,
@@ -522,10 +628,19 @@ def _build_dynamic_video_schema() -> Dict[str, Any]:
         models = []
 
     active_model = configured_model or provider.default_model()
-    model_meta = next(
-        (m for m in models if isinstance(m, dict) and m.get("id") == active_model),
-        {},
-    )
+
+    def _matches_active_model(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("id") == active_model:
+            return True
+        aliases = entry.get("aliases")
+        return (
+            isinstance(aliases, (list, tuple, set))
+            and active_model in aliases
+        )
+
+    model_meta = next((m for m in models if _matches_active_model(m)), {})
 
     backend_label = provider.display_name
     line = f"\nActive backend: {backend_label}"
@@ -549,6 +664,12 @@ def _build_dynamic_video_schema() -> Dict[str, Any]:
         parts.append(
             "- supports both text-to-video (omit image_url) and "
             "image-to-video (pass image_url) — routes automatically"
+        )
+    if "keyframes" in effective_modalities:
+        parts.append(
+            "- FLUX 3 extras: keyframes=[{frame_index,image_url}] (needs duration); "
+            "end_image_url with image_url for first/last frame; draft=true for "
+            "cheap /draft preview; draft_cache_url to enhance a draft"
         )
 
     if caps.get("aspect_ratios"):
