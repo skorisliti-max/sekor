@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -837,7 +838,31 @@ class CredentialPool:
                     self._entries[idx] = new
                     return
 
-    def _persist(self, *, removed_ids: Optional[List[str]] = None) -> None:
+    def _adopt_refresh_result(
+        self, expected: PooledCredential, refreshed: PooledCredential
+    ) -> Optional[PooledCredential]:
+        """Install a refresh result only while its starting generation is current."""
+        with self._lock:
+            for idx, current in enumerate(self._entries):
+                if current.id != expected.id:
+                    continue
+                if (
+                    current.access_token == expected.access_token
+                    and current.refresh_token == expected.refresh_token
+                ):
+                    self._entries[idx] = refreshed
+                    return refreshed
+                # Another actor already advanced this row after the refresh
+                # authority was released. Preserve and adopt that generation.
+                return current
+        return None
+
+    def _persist(
+        self,
+        *,
+        removed_ids: Optional[List[str]] = None,
+        authoritative_ids: Optional[List[str]] = None,
+    ) -> None:
         # Self-locking (RLock): snapshotting self._entries must not race a
         # concurrent rotation when called from the deferred refresh path.
         with self._lock:
@@ -845,6 +870,7 @@ class CredentialPool:
                 self.provider,
                 [entry.to_dict() for entry in self._entries],
                 removed_ids=removed_ids,
+                authoritative_ids=authoritative_ids,
             )
 
     def _is_terminal_auth_failure(
@@ -965,6 +991,40 @@ class CredentialPool:
                 return updated
         except Exception as exc:
             logger.debug("Failed to sync from credentials file: %s", exc)
+        return entry
+
+    def _sync_anthropic_entry_from_pool_store(
+        self, entry: PooledCredential
+    ) -> PooledCredential:
+        """Adopt an Anthropic token pair rotated by another pool instance."""
+        if self.provider != "anthropic":
+            return entry
+        try:
+            persisted = next(
+                (
+                    payload
+                    for payload in read_credential_pool(self.provider)
+                    if isinstance(payload, dict) and payload.get("id") == entry.id
+                ),
+                None,
+            )
+            if not isinstance(persisted, dict):
+                return entry
+            stored = PooledCredential.from_dict(self.provider, persisted)
+            if (
+                stored.access_token != entry.access_token
+                or stored.refresh_token != entry.refresh_token
+            ):
+                logger.debug(
+                    "Pool entry %s: adopting Anthropic OAuth tokens rotated by another process",
+                    entry.id,
+                )
+                self._replace_entry(entry, stored)
+                return stored
+        except Exception as exc:
+            logger.debug(
+                "Failed to sync Anthropic OAuth entry from credential pool: %s", exc
+            )
         return entry
 
     def _sync_codex_entry_from_auth_store(self, entry: PooledCredential) -> PooledCredential:
@@ -1373,7 +1433,14 @@ class CredentialPool:
                 self._mark_exhausted(entry, None)
             return None
 
-        # Codex and xAI OAuth refresh tokens are single-use.  The
+        # Hermes-managed PKCE grants need a cross-process refresh authority,
+        # but that authority must never nest the process-local pool lock. The
+        # dedicated path persists the canonical row while authoritative, then
+        # updates this pool only after releasing the file lock.
+        if self.provider == "anthropic" and entry.source == "hermes_pkce":
+            return self._refresh_hermes_pkce_entry(entry)
+
+        # Codex and xAI OAuth refresh tokens are single-use. The
         # sync→POST→write-back sequence below must run atomically across Hermes
         # processes: otherwise two processes can both adopt the same on-disk
         # token, both POST it, and the loser gets ``refresh_token_reused``.
@@ -1406,20 +1473,158 @@ class CredentialPool:
                 return self._refresh_entry_impl(synced, force=force)
         return self._refresh_entry_impl(entry, force=force)
 
+    def _refresh_hermes_pkce_entry(
+        self, entry: PooledCredential
+    ) -> Optional[PooledCredential]:
+        """Refresh one canonical PKCE generation without lock-order inversion."""
+        result: Optional[PooledCredential] = None
+        refresh_failed = False
+        settlement_failed = False
+        removed = False
+        with _auth_store_lock(
+            timeout_seconds=self._single_use_refresh_lock_timeout()
+        ):
+            persisted = next(
+                (
+                    payload
+                    for payload in read_credential_pool("anthropic")
+                    if isinstance(payload, dict) and payload.get("id") == entry.id
+                ),
+                None,
+            )
+            if not isinstance(persisted, dict):
+                # Another process explicitly removed this canonical identity.
+                # Never resurrect it from a stale process-local snapshot.
+                removed = True
+            else:
+                stored = PooledCredential.from_dict("anthropic", persisted)
+                if (
+                    stored.access_token != entry.access_token
+                    or stored.refresh_token != entry.refresh_token
+                ):
+                    result = stored
+                else:
+                    try:
+                        from agent.anthropic_adapter import (
+                            _write_hermes_oauth_credentials,
+                            refresh_anthropic_oauth_pure,
+                        )
+
+                        refreshed = refresh_anthropic_oauth_pure(
+                            stored.refresh_token, use_json=True
+                        )
+                        result = replace(
+                            stored,
+                            access_token=refreshed["access_token"],
+                            refresh_token=refreshed["refresh_token"],
+                            expires_at_ms=refreshed["expires_at_ms"],
+                            last_status=STATUS_OK,
+                            last_status_at=None,
+                            last_error_code=None,
+                            last_error_reason=None,
+                            last_error_message=None,
+                            last_error_reset_at=None,
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Credential refresh failed for anthropic/%s: %s",
+                            entry.id,
+                            exc,
+                        )
+                        # Re-check once before treating this generation as dead.
+                        winner = next(
+                            (
+                                payload
+                                for payload in read_credential_pool("anthropic")
+                                if isinstance(payload, dict)
+                                and payload.get("id") == entry.id
+                            ),
+                            None,
+                        )
+                        if isinstance(winner, dict):
+                            candidate = PooledCredential.from_dict(
+                                "anthropic", winner
+                            )
+                            if candidate.refresh_token != entry.refresh_token:
+                                result = replace(
+                                    candidate,
+                                    last_status=STATUS_OK,
+                                    last_status_at=None,
+                                    last_error_code=None,
+                                    last_error_reason=None,
+                                    last_error_message=None,
+                                    last_error_reset_at=None,
+                                )
+                        refresh_failed = result is None
+                    else:
+                        # A single-use redemption is not settled until its
+                        # successor is durable in the store every waiter reads.
+                        # Retry one transient atomic-write failure while still
+                        # holding the refresh authority; never report a
+                        # memory-only winner as ordinary success.
+                        canonical_committed = False
+                        for attempt in range(2):
+                            try:
+                                write_credential_pool(
+                                    "anthropic",
+                                    [result.to_dict()],
+                                    authoritative_ids=[result.id],
+                                )
+                                canonical_committed = True
+                                break
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to persist refreshed Anthropic PKCE pool row"
+                                    " (attempt %s/2): %s",
+                                    attempt + 1,
+                                    exc,
+                                )
+                        try:
+                            _write_hermes_oauth_credentials(
+                                result.access_token,
+                                result.refresh_token or "",
+                                int(result.expires_at_ms or 0),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to persist refreshed Anthropic PKCE singleton: %s",
+                                exc,
+                            )
+                        if not canonical_committed:
+                            settlement_failed = True
+                            result = None
+
+        if removed:
+            with self._lock:
+                self._entries = [item for item in self._entries if item.id != entry.id]
+                if self._current_id == entry.id:
+                    self._current_id = None
+            return None
+        if result is not None:
+            return self._adopt_refresh_result(entry, result)
+        if settlement_failed:
+            return None
+        if refresh_failed:
+            self._mark_exhausted(entry, None)
+        return None
+
     def _single_use_refresh_lock_timeout(self) -> float:
         """Lock timeout for single-use-refresh-token providers.
 
-        Covers the configured refresh POST timeout plus a margin so a slow
-        token endpoint cannot make the flock give up before the refresh
-        resolves.  Reads the provider's ``HERMES_*_REFRESH_TIMEOUT_SECONDS``
-        override.
+        Covers the refresh POST timeout plus a margin so a slow token endpoint
+        cannot make the flock give up before the refresh resolves. Codex and
+        xAI retain their existing timeout overrides; Anthropic uses its
+        adapter's 20-second request budget.
         """
-        env_var = (
-            "HERMES_CODEX_REFRESH_TIMEOUT_SECONDS"
-            if self.provider == "openai-codex"
-            else "HERMES_XAI_REFRESH_TIMEOUT_SECONDS"
-        )
-        refresh_timeout_seconds = auth_mod.env_float(env_var, 20)
+        if self.provider == "anthropic":
+            refresh_timeout_seconds = 20.0
+        else:
+            env_var = (
+                "HERMES_CODEX_REFRESH_TIMEOUT_SECONDS"
+                if self.provider == "openai-codex"
+                else "HERMES_XAI_REFRESH_TIMEOUT_SECONDS"
+            )
+            refresh_timeout_seconds = auth_mod.env_float(env_var, 20)
         return max(
             float(auth_mod.AUTH_LOCK_TIMEOUT_SECONDS),
             float(refresh_timeout_seconds) + 5.0,
@@ -1455,6 +1660,19 @@ class CredentialPool:
                         )
                     except Exception as wexc:
                         logger.debug("Failed to write refreshed token to credentials file: %s", wexc)
+                elif entry.source == "hermes_pkce":
+                    try:
+                        from agent.anthropic_adapter import _write_hermes_oauth_credentials
+
+                        _write_hermes_oauth_credentials(
+                            refreshed["access_token"],
+                            refreshed["refresh_token"],
+                            refreshed["expires_at_ms"],
+                        )
+                    except Exception as wexc:
+                        logger.debug(
+                            "Failed to write refreshed Hermes PKCE token: %s", wexc
+                        )
             elif self.provider == "openai-codex":
                 # Adopt fresher tokens from auth.json before spending the
                 # refresh_token — single-use tokens consumed by another Hermes
@@ -1544,6 +1762,23 @@ class CredentialPool:
                     # Credentials file had a valid (non-expired) token — use it directly
                     logger.debug("Credentials file has valid token, using without refresh")
                     return synced
+            elif self.provider == "anthropic":
+                # Re-check canonical state before a terminal response poisons
+                # this process-local copy of a grant another process rotated.
+                synced = self._sync_anthropic_entry_from_pool_store(entry)
+                if synced.refresh_token != entry.refresh_token:
+                    updated = replace(
+                        synced,
+                        last_status=STATUS_OK,
+                        last_status_at=None,
+                        last_error_code=None,
+                        last_error_reason=None,
+                        last_error_message=None,
+                        last_error_reset_at=None,
+                    )
+                    self._replace_entry(synced, updated)
+                    self._persist()
+                    return updated
             # For xai-oauth: same race as nous — another process may have
             # consumed the refresh token between our proactive sync and the
             # HTTP call.  Re-check auth.json and adopt the fresh tokens if
@@ -1778,7 +2013,7 @@ class CredentialPool:
             last_error_reset_at=None,
         )
         self._replace_entry(entry, updated)
-        self._persist()
+        self._persist(authoritative_ids=[updated.id])
         # Sync refreshed tokens back to auth.json providers so that
         # _seed_from_singletons() on the next load_pool() sees fresh state
         # instead of re-seeding stale/consumed tokens.
@@ -1891,10 +2126,10 @@ class CredentialPool:
         reset to STATUS_OK and persisted.  When *refresh* is True, entries
         that need a token refresh are refreshed (skipped on failure).
 
-        Single-use-token refreshes (openai-codex, xai-oauth) are returned as
-        *pending_refresh* tuples so the caller can execute them outside the
-        lock, avoiding stalling all pool consumers during cross-process flock
-        acquisition + OAuth network I/O.
+        Single-use-token refreshes (openai-codex, xai-oauth, anthropic) are
+        returned as *pending_refresh* tuples so the caller can execute them
+        outside the lock, avoiding stalling all pool consumers during
+        cross-process flock acquisition + OAuth network I/O.
         """
         now = time.time()
         cleared_any = False
@@ -2019,13 +2254,15 @@ class CredentialPool:
                     entry = cleared
                     cleared_any = True
             if refresh and self._entry_needs_refresh(entry):
-                if self.provider in ("openai-codex", "xai-oauth"):
+                if self.provider in ("openai-codex", "xai-oauth", "anthropic"):
                     # Defer single-use-token refresh to avoid holding the
                     # threading lock during cross-process flock + network I/O.
                     sync_fn = (
                         self._sync_codex_entry_from_auth_store
                         if self.provider == "openai-codex"
                         else self._sync_xai_oauth_entry_from_pool_store
+                        if self.provider == "xai-oauth"
+                        else self._sync_anthropic_entry_from_pool_store
                     )
                     pending_refresh.append((entry, sync_fn))
                     continue
@@ -2337,7 +2574,8 @@ class CredentialPool:
 
     def try_refresh_current(self) -> Optional[PooledCredential]:
         with self._lock:
-            return self._try_refresh_current_unlocked()
+            entry = self._current_unlocked()
+        return self._try_refresh_entry(entry)
 
     def try_refresh_matching(
         self,
@@ -2377,18 +2615,20 @@ class CredentialPool:
                     entry = self._current_unlocked() or self._select_unlocked(
                         refresh=False
                     )[0]
-            if entry is None:
-                return None
-            self._current_id = entry.id
-            return self._try_refresh_current_unlocked()
+            if entry is not None:
+                self._current_id = entry.id
+        return self._try_refresh_entry(entry)
 
-    def _try_refresh_current_unlocked(self) -> Optional[PooledCredential]:
-        entry = self._current_unlocked()
+    def _try_refresh_entry(
+        self, entry: Optional[PooledCredential]
+    ) -> Optional[PooledCredential]:
+        """Force one refresh without holding the pool lock over I/O."""
         if entry is None:
             return None
         refreshed = self._refresh_entry(entry, force=True)
         if refreshed is not None:
-            self._current_id = refreshed.id
+            with self._lock:
+                self._current_id = refreshed.id
         return refreshed
 
     def reset_statuses(self) -> int:
@@ -2490,13 +2730,39 @@ def _upsert_entry(entries: List[PooledCredential], provider: str, source: str, p
     field_updates = {}
     extra_updates = {}
     _field_names = {f.name for f in fields(existing)}
+    incoming_expires_at_ms = payload.get("expires_at_ms")
+    preserve_fresher_pkce_tokens = False
+    if (
+        provider == "anthropic"
+        and source == "hermes_pkce"
+        and existing.auth_type == AUTH_TYPE_OAUTH
+        and existing.expires_at_ms is not None
+        and incoming_expires_at_ms is not None
+    ):
+        try:
+            preserve_fresher_pkce_tokens = (
+                int(incoming_expires_at_ms) <= int(existing.expires_at_ms)
+                and (
+                    payload.get("access_token") != existing.access_token
+                    or payload.get("refresh_token") != existing.refresh_token
+                )
+            )
+        except (TypeError, ValueError):
+            preserve_fresher_pkce_tokens = False
     token_changed = (
-        "access_token" in payload
+        not preserve_fresher_pkce_tokens
+        and "access_token" in payload
         and payload["access_token"] is not None
         and payload["access_token"] != existing.access_token
     )
     for key, value in payload.items():
         if key in {"id", "priority"} or value is None:
+            continue
+        if preserve_fresher_pkce_tokens and key in {
+            "access_token",
+            "refresh_token",
+            "expires_at_ms",
+        }:
             continue
         if key == "label" and existing.label:
             continue
@@ -2628,10 +2894,15 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
                 changed = True
             return changed, active_sources
 
-        from agent.anthropic_adapter import read_claude_code_credentials, read_hermes_oauth_credentials
+        from agent.anthropic_adapter import (
+            _write_hermes_oauth_credentials,
+            read_claude_code_credentials,
+            read_hermes_oauth_credentials,
+        )
 
+        hermes_oauth_creds = read_hermes_oauth_credentials()
         for source_name, creds in (
-            ("hermes_pkce", read_hermes_oauth_credentials()),
+            ("hermes_pkce", hermes_oauth_creds),
             ("claude_code", read_claude_code_credentials()),
         ):
             if creds and creds.get("accessToken"):
@@ -2651,6 +2922,63 @@ def _seed_from_singletons(provider: str, entries: List[PooledCredential]) -> Tup
                         "label": label_from_token(creds.get("accessToken", ""), source_name),
                     },
                 )
+
+        # Older dashboard logins mirrored the one file-backed PKCE grant into
+        # a second manual:dashboard_pkce row. Anthropic refresh tokens rotate
+        # on use, so two rows must never retain the same underlying grant.
+        # Collapse that legacy pair while preserving whichever pool row has
+        # the latest expiry; on a tie prefer the dashboard row because the
+        # file-backed row may just have been re-seeded from stale disk state.
+        if hermes_oauth_creds and "hermes_pkce" in active_sources:
+            shared_sources = {"hermes_pkce", "manual:dashboard_pkce"}
+            candidates = [
+                entry for entry in entries if entry.source in shared_sources
+            ]
+            if len(candidates) > 1:
+
+                def _pkce_freshness(item: PooledCredential) -> Tuple[int, int]:
+                    try:
+                        expires = int(item.expires_at_ms or 0)
+                    except (TypeError, ValueError):
+                        expires = 0
+                    return expires, int(item.source == "manual:dashboard_pkce")
+
+                winner = max(candidates, key=_pkce_freshness)
+                canonical = next(
+                    item for item in candidates if item.source == "hermes_pkce"
+                )
+                merged = replace(
+                    winner,
+                    id=canonical.id,
+                    source="hermes_pkce",
+                    priority=canonical.priority,
+                )
+                collapsed = []
+                inserted = False
+                for item in entries:
+                    if item.source not in shared_sources:
+                        collapsed.append(item)
+                    elif not inserted:
+                        collapsed.append(merged)
+                        inserted = True
+                entries[:] = collapsed
+                changed = True
+
+                if (
+                    winner.access_token != hermes_oauth_creds.get("accessToken")
+                    or winner.refresh_token != hermes_oauth_creds.get("refreshToken")
+                    or winner.expires_at_ms != hermes_oauth_creds.get("expiresAt")
+                ):
+                    try:
+                        _write_hermes_oauth_credentials(
+                            winner.access_token,
+                            winner.refresh_token or "",
+                            int(winner.expires_at_ms or 0),
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed to repair stale Hermes PKCE singleton: %s", exc
+                        )
 
     elif provider == "nous":
         state = _load_provider_state(auth_store, "nous")
@@ -3194,6 +3522,17 @@ def _seed_custom_pool(pool_key: str, entries: List[PooledCredential]) -> Tuple[b
 
 def load_pool(provider: str) -> CredentialPool:
     provider = (provider or "").strip().lower()
+    authority = (
+        _auth_store_lock(timeout_seconds=25.0)
+        if provider == "anthropic"
+        else nullcontext()
+    )
+    with authority:
+        return _load_pool_under_authority(provider)
+
+
+def _load_pool_under_authority(provider: str) -> CredentialPool:
+    """Load and heal one pool while any required provider authority is held."""
     raw_entries = read_credential_pool(provider)
     disk_ids = {
         entry.get("id")
@@ -3212,7 +3551,8 @@ def load_pool(provider: str) -> CredentialPool:
             provider,
             payload.get("access_token"),
             payload.get("auth_type", AUTH_TYPE_API_KEY),
-        ) != payload.get("auth_type", AUTH_TYPE_API_KEY)
+        )
+        != payload.get("auth_type", AUTH_TYPE_API_KEY)
         for payload in raw_entries
     )
     if raw_needs_auth_normalization:
@@ -3220,16 +3560,39 @@ def load_pool(provider: str) -> CredentialPool:
         # Keep that fallback read-only: only the store that owns these rows may
         # rewrite them. Loading the default/root profile will heal global rows.
         active_pool = _load_auth_store().get("credential_pool")
-        active_entries = active_pool.get(provider) if isinstance(active_pool, dict) else None
+        active_entries = (
+            active_pool.get(provider) if isinstance(active_pool, dict) else None
+        )
         raw_needs_auth_normalization = bool(active_entries)
 
+    authoritative_ids = set()
     if provider.startswith(CUSTOM_POOL_PREFIX):
         # Custom endpoint pool — seed from custom_providers config and model config
         custom_changed, custom_sources = _seed_custom_pool(provider, entries)
-        changed = raw_needs_sanitization or raw_needs_auth_normalization or custom_changed
+        changed = (
+            raw_needs_sanitization
+            or raw_needs_auth_normalization
+            or custom_changed
+        )
         changed |= _prune_stale_seeded_entries(entries, custom_sources)
     else:
+        canonical_before = next(
+            (
+                entry
+                for entry in entries
+                if provider == "anthropic" and entry.source == "hermes_pkce"
+            ),
+            None,
+        )
+        had_legacy_pkce_mirror = canonical_before is not None and any(
+            entry.source == "manual:dashboard_pkce" for entry in entries
+        )
         singleton_changed, singleton_sources = _seed_from_singletons(provider, entries)
+        if had_legacy_pkce_mirror and singleton_changed:
+            # The migration explicitly selected one generation while the same
+            # authority covered singleton repair. Let that winner cross the
+            # disk-boundary stale-writer guard, including on an expiry tie.
+            authoritative_ids.add(canonical_before.id)
         env_changed, env_sources = _seed_from_env(provider, entries)
         changed = (
             raw_needs_sanitization
@@ -3250,9 +3613,15 @@ def load_pool(provider: str) -> CredentialPool:
 
     if changed:
         new_ids = {entry.id for entry in entries}
+        write_kwargs = {"removed_ids": disk_ids - new_ids}
+        if authoritative_ids:
+            write_kwargs["authoritative_ids"] = authoritative_ids
         write_credential_pool(
             provider,
-            [entry.to_dict() for entry in sorted(entries, key=lambda item: item.priority)],
-            removed_ids=disk_ids - new_ids,
+            [
+                entry.to_dict()
+                for entry in sorted(entries, key=lambda item: item.priority)
+            ],
+            **write_kwargs,
         )
     return CredentialPool(provider, entries)
