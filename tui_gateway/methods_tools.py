@@ -333,13 +333,21 @@ def _(rid, params: dict) -> dict:
         try:
             from agent.skill_commands import scan_skill_commands
 
+            raw_cwd = str(params.get("cwd") or "").strip()
+            project_start = Path(raw_cwd) if raw_cwd else None
+
             # Usage + origin per skill command. Surfaces here rather than in a
             # second RPC because every consumer that renders the catalog also
             # wants to rank it, and both reads are cheap sidecar files already
             # loaded once per catalog build.
             usage, origin_of = _skill_usage_lookup()
 
-            for k, info in sorted(scan_skill_commands().items()):
+            commands = (
+                scan_skill_commands()
+                if project_start is None
+                else scan_skill_commands(project_start=project_start)
+            )
+            for k, info in sorted(commands.items()):
                 d = str(info.get("description", "Skill"))
                 all_pairs.append([k, d[:120] + ("…" if len(d) > 120 else "")])
                 name = str(info.get("name") or k.lstrip("/"))

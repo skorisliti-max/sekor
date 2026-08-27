@@ -8743,6 +8743,28 @@ def test_complete_slash_returns_plain_string_fields():
         assert isinstance(item["meta"], str), item
 
 
+def test_complete_slash_scopes_skill_discovery_to_request_cwd(monkeypatch, tmp_path):
+    seen = []
+
+    def _commands(project_start=None):
+        seen.append(project_start)
+        return {"/project-only": {"description": "Project skill"}}
+
+    monkeypatch.setattr("agent.skill_commands.get_skill_commands", _commands)
+    monkeypatch.setattr("agent.skill_bundles.get_skill_bundles", lambda: {})
+
+    resp = server.handle_request(
+        {
+            "id": "1",
+            "method": "complete.slash",
+            "params": {"cwd": str(tmp_path), "text": "/project"},
+        }
+    )
+
+    assert any(item["text"] == "project-only" for item in resp["result"]["items"])
+    assert seen and set(seen) == {tmp_path}
+
+
 def test_complete_slash_includes_tui_details_command():
     resp = server.handle_request(
         {"id": "1", "method": "complete.slash", "params": {"text": "/det"}}
@@ -10592,6 +10614,25 @@ def test_commands_catalog_surfaces_quick_commands(monkeypatch):
 
     assert resp["result"]["canon"]["/build"] == "/build"
     assert resp["result"]["canon"]["/notes"] == "/notes"
+
+
+def test_commands_catalog_scopes_skill_discovery_to_request_cwd(
+    monkeypatch, tmp_path
+):
+    seen = []
+
+    def _commands(project_start=None):
+        seen.append(project_start)
+        return {"/project-only": {"name": "project-only", "description": "Project skill"}}
+
+    monkeypatch.setattr("agent.skill_commands.scan_skill_commands", _commands)
+
+    resp = server.handle_request(
+        {"id": "1", "method": "commands.catalog", "params": {"cwd": str(tmp_path)}}
+    )
+
+    assert "/project-only" in dict(resp["result"]["pairs"])
+    assert seen == [tmp_path]
 
 
 def test_commands_catalog_ranks_skill_commands_by_recorded_usage(monkeypatch):

@@ -255,6 +255,48 @@ class TestScanSkillCommands:
             assert "/b-only" in profile_b_commands
             assert "/a-only" not in profile_b_commands
 
+    def test_get_skill_commands_rescans_when_project_changes(self, tmp_path):
+        """Desktop sessions in one backend must not share project skills."""
+        import agent.skill_commands as sc_mod
+        import agent.skill_utils as su_mod
+        from agent.skill_commands import get_skill_commands
+
+        empty_local_dir = tmp_path / "no-local-skills"
+        empty_local_dir.mkdir()
+        project_a = tmp_path / "project-a"
+        project_b = tmp_path / "project-b"
+        for project in (project_a, project_b):
+            (project / ".git").mkdir(parents=True)
+
+        skills_a = project_a / ".hermes" / "skills"
+        skills_b = project_b / ".hermes" / "skills"
+        _make_skill(skills_a, "a-only")
+        _make_skill(skills_b, "b-only")
+
+        def _project_dirs(start=None):
+            root = Path(start)
+            return [root / ".hermes" / "skills"]
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", empty_local_dir),
+            patch.object(su_mod, "get_project_skills_dirs", side_effect=_project_dirs),
+            patch.object(su_mod, "iter_project_skill_files", side_effect=lambda d: d.rglob("SKILL.md")),
+            patch.object(sc_mod, "_skill_commands", {}),
+            patch.object(sc_mod, "_skill_commands_platform", None),
+            patch.object(sc_mod, "_skill_commands_home", None),
+            patch.object(sc_mod, "_skill_commands_project", None),
+        ):
+            commands_a = dict(get_skill_commands(project_start=project_a))
+            commands_b = dict(get_skill_commands(project_start=project_b))
+            commands_a_again = dict(get_skill_commands(project_start=project_a))
+
+        assert "/a-only" in commands_a
+        assert "/b-only" not in commands_a
+        assert "/b-only" in commands_b
+        assert "/a-only" not in commands_b
+        assert "/a-only" in commands_a_again
+        assert "/b-only" not in commands_a_again
+
     def test_get_skill_commands_rescans_when_leaving_platform_scope(self, tmp_path, monkeypatch):
         """Returning to no-platform-scope (CLI / cron / RL) after a gateway
         session must rescan so the unfiltered view is repopulated (#14536).

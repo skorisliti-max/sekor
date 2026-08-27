@@ -61,6 +61,9 @@ const SESSION_INLINE_LIMIT = 7
 /** Live `/` completions backed by the gateway's `complete.slash` RPC. */
 export function useSlashCompletions(options: {
   gateway: HermesGateway | null
+  /** Logical backend cwd for the active session. Project-local skills are
+   * discovered relative to this path, not the backend launch directory. */
+  cwd?: string | null
   /** Desktop theme list — `/skin` is owned client-side, so its arg completions
    *  come from here, not the backend (whose skin list is CLI/TUI-only). */
   skinThemes?: DesktopThemeCommandOption[]
@@ -69,9 +72,11 @@ export function useSlashCompletions(options: {
   adapter: Unstable_TriggerAdapter
   loading: boolean
 } {
-  const { gateway, skinThemes, activeSkin } = options
+  const { gateway, cwd, skinThemes, activeSkin } = options
   const enabled = Boolean(gateway)
   const epoch = useStore($slashCompletionsEpoch)
+  const projectKey = cwd?.trim() || ''
+  const catalogKey = `catalog:${projectKey}`
 
   const fetcher = useCallback(
     async (query: string): Promise<CompletionPayload> => {
@@ -143,7 +148,9 @@ export function useSlashCompletions(options: {
       try {
         if (!query) {
           const catalog = filterDesktopCommandsCatalog(
-            await cachedSlashCompletion('catalog', () => gateway.request<CommandsCatalogLike>('commands.catalog'))
+            await cachedSlashCompletion(catalogKey, () =>
+              gateway.request<CommandsCatalogLike>('commands.catalog', { cwd: projectKey })
+            )
           )
 
           // Prefer the categorized layout so the popover renders section headers
@@ -183,8 +190,11 @@ export function useSlashCompletions(options: {
           return { items, query }
         }
 
-        const result = await cachedSlashCompletion(`slash:${text.toLowerCase()}`, () =>
-          gateway.request<{ items?: CompletionEntry[]; replace_from?: number }>('complete.slash', { text })
+        const result = await cachedSlashCompletion(`slash:${projectKey}:${text.toLowerCase()}`, () =>
+          gateway.request<{ items?: CompletionEntry[]; replace_from?: number }>('complete.slash', {
+            cwd: projectKey,
+            text
+          })
         )
 
         // Arg-completion items (replace_from > 1) carry just the arg stub —
@@ -232,7 +242,7 @@ export function useSlashCompletions(options: {
         // search that hides a match is broken. Usage rides along on the catalog
         // response, which the popover has already fetched by the time anyone
         // types; if it somehow hasn't, order falls back to the backend's.
-        const catalogSkills = peekCachedSlashCompletion<CommandsCatalogLike>('catalog')?.skills
+        const catalogSkills = peekCachedSlashCompletion<CommandsCatalogLike>(catalogKey)?.skills
 
         const ranked = [
           ...decorated.filter(item => item.group !== 'Skills'),
@@ -249,7 +259,7 @@ export function useSlashCompletions(options: {
         return { items: [], query }
       }
     },
-    [gateway, skinThemes, activeSkin]
+    [gateway, projectKey, catalogKey, skinThemes, activeSkin]
   )
 
   const toItem = useCallback((entry: CompletionEntry, index: number): Unstable_TriggerItem => {
@@ -291,9 +301,9 @@ export function useSlashCompletions(options: {
         return true
       }
 
-      return hasCachedSlashCompletion(query ? `slash:${text.toLowerCase()}` : 'catalog')
+      return hasCachedSlashCompletion(query ? `slash:${projectKey}:${text.toLowerCase()}` : catalogKey)
     },
-    [skinThemes]
+    [skinThemes, projectKey, catalogKey]
   )
 
   return useLiveCompletionAdapter({ enabled, epoch, fetcher, isCached, toItem })
