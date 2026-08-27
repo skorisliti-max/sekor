@@ -5,9 +5,12 @@ import { useSessionView } from '@/app/chat/session-view'
 import { useI18n } from '@/i18n'
 import { MonitorPlay } from '@/lib/icons'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
+import { isFileMediaPath } from '@/lib/media'
 import { previewName } from '@/lib/preview-targets'
 import { notifyError } from '@/store/notifications'
 import { $previewTabSources, closePreviewForSource, openPreview, type PreviewRecordSource } from '@/store/preview'
+
+import { FileDownloadLink } from './file-download-link'
 
 export function PreviewAttachment({ source = 'manual', target }: { source?: PreviewRecordSource; target: string }) {
   const { t } = useI18n()
@@ -21,6 +24,7 @@ export function PreviewAttachment({ source = 'manual', target }: { source?: Prev
   const requestTokenRef = useRef(0)
   const targetRef = useRef(target)
   const name = previewName(target)
+  const downloadable = isFileMediaPath(target)
   const isActive = openSources.includes(target)
 
   cwdRef.current = cwd
@@ -99,9 +103,19 @@ export function PreviewAttachment({ source = 'manual', target }: { source?: Prev
       <span className="grid size-6 shrink-0 place-items-center rounded-md bg-muted/55 text-muted-foreground/85">
         <MonitorPlay className="size-3.5" />
       </span>
-      <span className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90" title={target}>
-        {name}
-      </span>
+      {downloadable ? (
+        <FileDownloadLink
+          className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90"
+          path={target}
+          title={target}
+        >
+          {name}
+        </FileDownloadLink>
+      ) : (
+        <span className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90" title={target}>
+          {name}
+        </span>
+      )}
       <button
         className="shrink-0 rounded-md border border-(--ui-stroke-tertiary) bg-background/40 px-2 py-1 text-[0.7rem] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground disabled:opacity-50"
         disabled={opening}

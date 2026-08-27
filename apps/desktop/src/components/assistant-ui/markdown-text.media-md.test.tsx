@@ -40,6 +40,7 @@ describe('markdown documents delivered via MEDIA', () => {
     render(<MarkdownTextContent isRunning={false} text={`[archive.zip](${href})`} />)
 
     expect(await screen.findByText(/archive\.zip/)).toBeTruthy()
-    expect(screen.queryByRole('button')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Open preview' })).toBeNull()
+    expect(screen.getByRole('link', { name: 'archive.zip' }).getAttribute('download')).toBe('archive.zip')
   })
 })
