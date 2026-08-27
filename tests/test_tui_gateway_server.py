@@ -414,11 +414,19 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
     monkeypatch.setattr(server, "_wait_agent", lambda _session, _rid: None)
     # The deferred inline-fallback thread now waits via the patient variant.
     monkeypatch.setattr(server, "_wait_agent_for_prompt", lambda _session, _rid, _sid: None)
-    monkeypatch.setattr(
-        server,
-        "_run_prompt_submit",
-        lambda rid, sid, _session, text, **_kwargs: inline_calls.append((rid, sid, text)),
-    )
+    def _run_inline(
+        rid,
+        sid,
+        _session,
+        text,
+        *,
+        submitted_at=None,
+        message_id=None,
+        **_kwargs,
+    ):
+        inline_calls.append((rid, sid, text, submitted_at, message_id))
+
+    monkeypatch.setattr(server, "_run_prompt_submit", _run_inline)
     monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
 
     try:
@@ -426,7 +434,12 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
             {
                 "id": "fallback-turn",
                 "method": "prompt.submit",
-                "params": {"session_id": "iso-fallback", "text": "hello"},
+                "params": {
+                    "session_id": "iso-fallback",
+                    "text": "hello",
+                    "submitted_at": 123.5,
+                    "message_id": "fallback-message",
+                },
             }
         )
     finally:
@@ -437,7 +450,9 @@ def test_prompt_submit_fails_open_inline_when_compute_host_dispatch_breaks(monke
         "id": "fallback-turn",
         "result": {"status": "streaming"},
     }
-    assert inline_calls == [("fallback-turn", "iso-fallback", "hello")]
+    assert inline_calls == [
+        ("fallback-turn", "iso-fallback", "hello", 123.5, "fallback-message")
+    ]
     assert session.get("_compute_host_active") is not True
 
 
@@ -17716,7 +17731,11 @@ def test_close_sessions_for_transport_closes_flagged_repoints_rest(monkeypatch):
     transport = object()  # the disconnecting transport
     server._sessions.clear()
     server._sessions["a"] = {"transport": transport, "close_on_disconnect": True}
-    server._sessions["b"] = {"transport": transport, "close_on_disconnect": False}
+    server._sessions["b"] = {
+        "transport": transport,
+        "close_on_disconnect": False,
+        "history_lock": threading.Lock(),
+    }
     try:
         server._close_sessions_for_transport(transport, end_reason="ws_disconnect")
         assert seen == [("a", "ws_disconnect")]  # only the flagged one closed
@@ -17755,7 +17774,13 @@ def test_close_sessions_for_transport_skips_rebound_session(monkeypatch):
             return dict.get(self, key, default)
 
     session = _RebindsOnStomp(
-        {"transport": old_transport, "close_on_disconnect": False}
+        {
+            "transport": old_transport,
+            "close_on_disconnect": False,
+            # Real sessions always carry this; the detach path serializes the
+            # ownership re-check under it (see sibling test above).
+            "history_lock": threading.Lock(),
+        }
     )
     server._sessions.clear()
     server._sessions["rebound"] = session
