@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -1015,15 +1016,16 @@ def test_find_windows_gateway_services_maps_verified_pid_tree(monkeypatch):
     profile = SimpleNamespace(profile="default", pid=300, create_time=300.0)
 
     class FakeService:
-        def __init__(self, name, pid):
+        def __init__(self, name, pid, status="running"):
             self.name = name
             self.pid = pid
+            self._status = status
 
         def as_dict(self):
             return {
                 "name": self.name,
                 "pid": self.pid,
-                "status": "running",
+                "status": self._status,
             }
 
     class FakeProcess:
@@ -1044,7 +1046,7 @@ def test_find_windows_gateway_services_maps_verified_pid_tree(monkeypatch):
     fake_psutil = SimpleNamespace(
         win_service_iter=lambda: [
             FakeService("HermesGateway", 100),
-            FakeService("UnrelatedService", 900),
+            FakeService("BcastDVRUserService_abcde", 900, "stop_pending"),
         ],
         Process=FakeProcess,
     )
@@ -1066,6 +1068,189 @@ def test_find_windows_gateway_services_maps_verified_pid_tree(monkeypatch):
             gateway_create_time=300.0,
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("service_name", "service_pid", "expected_error"),
+    [
+        pytest.param(
+            "BcastDVRUserService_abcde", 900, None, id="unrelated-service"
+        ),
+        pytest.param(
+            "UnrelatedPendingService",
+            200,
+            "UnrelatedPendingService=stop_pending",
+            id="gateway-ancestor",
+        ),
+    ],
+)
+def test_find_windows_gateway_services_scopes_transitional_status_to_ancestry(
+    monkeypatch,
+    service_name,
+    service_pid,
+    expected_error,
+):
+    """Only a transitional service in the gateway ancestry blocks discovery."""
+    monkeypatch.setattr(gateway.sys, "platform", "win32")
+    profile = gateway.ProfileGatewayProcess(
+        profile="default", path=Path("profile"), pid=300, create_time=300.0
+    )
+
+    class FakeService:
+        def as_dict(self):
+            return {
+                "name": service_name,
+                "pid": service_pid,
+                "status": "stop_pending",
+            }
+
+    class FakeProcess:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def parents(self):
+            assert self.pid == 300
+            return [FakeProcess(200)]
+
+        def create_time(self):
+            return float(self.pid)
+
+    fake_psutil = SimpleNamespace(
+        win_service_iter=lambda: [FakeService()],
+        Process=FakeProcess,
+    )
+
+    if expected_error:
+        with pytest.raises(RuntimeError, match=expected_error):
+            gateway.find_windows_gateway_services(
+                psutil_module=fake_psutil,
+                profile_processes=[profile],
+            )
+    else:
+        assert (
+            gateway.find_windows_gateway_services(
+                psutil_module=fake_psutil,
+                profile_processes=[profile],
+            )
+            == []
+        )
+
+
+def test_find_windows_gateway_services_rejects_transitional_service_without_pid(
+    monkeypatch,
+):
+    """A transitional service with no PID has ambiguous ownership."""
+    monkeypatch.setattr(gateway.sys, "platform", "win32")
+
+    class FakeService:
+        def as_dict(self):
+            return {
+                "name": "UnknownPending",
+                "pid": 0,
+                "status": "start_pending",
+            }
+
+    fake_psutil = SimpleNamespace(win_service_iter=lambda: [FakeService()])
+
+    with pytest.raises(RuntimeError, match="SCM service enumeration failed") as excinfo:
+        gateway.find_windows_gateway_services(
+            psutil_module=fake_psutil,
+            profile_processes=[],
+        )
+
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert "UnknownPending=start_pending has no valid process ID" in str(
+        excinfo.value.__cause__
+    )
+
+
+@pytest.mark.parametrize(
+    ("create_times", "expected_error"),
+    [
+        pytest.param(
+            [ProcessLookupError("gone")],
+            "could not validate PID 900",
+            id="stale-pid",
+        ),
+        pytest.param(
+            [900.0, 901.0],
+            "identity changed during SCM discovery",
+            id="reused-pid",
+        ),
+    ],
+)
+def test_find_windows_gateway_services_validates_transitional_process_identity(
+    monkeypatch,
+    create_times,
+    expected_error,
+):
+    monkeypatch.setattr(gateway.sys, "platform", "win32")
+    remaining_create_times = iter(create_times)
+
+    class FakeService:
+        def as_dict(self):
+            return {
+                "name": "UnrelatedPending",
+                "pid": 900,
+                "status": "stop_pending",
+            }
+
+    class FakeProcess:
+        def __init__(self, pid):
+            assert pid == 900
+
+        def create_time(self):
+            value = next(remaining_create_times)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+    fake_psutil = SimpleNamespace(
+        win_service_iter=lambda: [FakeService()],
+        Process=FakeProcess,
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        gateway.find_windows_gateway_services(
+            psutil_module=fake_psutil,
+            profile_processes=[],
+        )
+
+    errors = [str(excinfo.value), str(excinfo.value.__cause__)]
+    assert any(expected_error in error for error in errors)
+
+
+@pytest.mark.parametrize("service_status", ["paused", "unknown", None])
+def test_find_windows_gateway_services_rejects_non_pending_indeterminate_status(
+    monkeypatch,
+    service_status,
+):
+    monkeypatch.setattr(gateway.sys, "platform", "win32")
+
+    class FakeService:
+        def as_dict(self):
+            return {
+                "name": "UnexpectedState",
+                "pid": 900,
+                "status": service_status,
+            }
+
+        def status(self):
+            return service_status
+
+    fake_psutil = SimpleNamespace(win_service_iter=lambda: [FakeService()])
+
+    with pytest.raises(RuntimeError, match="SCM service enumeration failed") as excinfo:
+        gateway.find_windows_gateway_services(
+            psutil_module=fake_psutil,
+            profile_processes=[],
+        )
+
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+    assert (
+        f"UnexpectedState has indeterminate status: {service_status}"
+        in str(excinfo.value.__cause__)
+    )
 
 
 def test_find_windows_gateway_services_rejects_shared_service_host_pid(monkeypatch):
