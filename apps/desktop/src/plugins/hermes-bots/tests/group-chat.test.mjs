@@ -204,7 +204,7 @@ function load(turnScript, { busyUntilResumeCall, clarifyUntilResumeCall, approva
     .replace(/^import .* from 'react\/jsx-runtime'\r?\n/m, '')
     .replace('export default {', 'globalThis.plugin = {')
     .concat(
-      '\nglobalThis.__gc = { sendToGroupChat, runGroupChatRounds, harvestStrandedGroupReply, resolveGroupResponders, parseGroupChatMentions, rotateGroupSpeakers, isGroupPassText, formatGroupChatLine, groupSpeakerLabel, buildGroupChatTurnPrompt, trimGroupChatLog, groupChatSyncSnapshot, groupChatGatewayJsonSize, mergeGroupChatSyncSnapshots, mergeRemoteGroupChatSnapshotIntoRooms, scheduleGroupChatServerSync, disbandGroupChat, renameGroupChat, updateGroupChat, durableGroupChatRooms, persistGroupChatRooms, ensureGroupChatSession, uniqueGroupChatName, liveGroupChatNames, groupChatNames, openGroupChat, closeGroupChatMainTab, shouldRenderGroupChatInPane, syncGroupClarify, clearGroupClarify, answerGroupClarify, $groupClarify, $groupChats, $groupNeedsYou, $groupChatWorkspace, $groupMainTabsRev, $botMeta, $lastRoster, GROUP_CHAT_MAX_ROUNDS, GROUP_CHAT_MAX_MESSAGES };\n'
+      '\nglobalThis.__gc = { sendToGroupChat, runGroupChatRounds, harvestStrandedGroupReply, resolveGroupResponders, parseGroupChatMentions, rotateGroupSpeakers, isGroupPassText, formatGroupChatLine, groupSpeakerLabel, buildGroupChatTurnPrompt, trimGroupChatLog, groupChatSyncSnapshot, groupChatGatewayJsonSize, mergeGroupChatSyncSnapshots, mergeRemoteGroupChatSnapshotIntoRooms, scheduleGroupChatServerSync, disbandGroupChat, renameGroupChat, updateGroupChat, durableGroupChatRooms, persistGroupChatRooms, ensureGroupChatSession, uniqueGroupChatName, liveGroupChatNames, groupChatNames, openGroupChat, closeGroupChatMainTab, shouldRenderGroupChatInPane, groupAttentionRoomVisible, groupMainVisibilityAtom, showGroupAttentionMarker, syncGroupClarify, clearGroupClarify, answerGroupClarify, $groupClarify, $groupChats, $groupNeedsYou, $groupChatWorkspace, $groupMainTabsRev, $botMeta, $lastRoster, GROUP_CHAT_MAX_ROUNDS, GROUP_CHAT_MAX_MESSAGES };\n'
     )
   vm.runInNewContext(source, context, { filename: 'plugin.js' })
   const storageWrites = new Map()
@@ -563,6 +563,34 @@ test('needs-you: a member reply mentioning @user badges the group; user send cle
   const gc2 = gc // same room: user reply clears
   gc2.sendToGroupChat('Escalate', [{ name: 'research', title: '' }], 'use the ops account')
   assert.equal(gc2.$groupNeedsYou.get().Escalate, false)
+})
+
+test('needs-you marker: attention stays quiet while the room is visible', () => {
+  const gc = load(() => '(pass)')
+
+  assert.equal(gc.groupAttentionRoomVisible(true, false, false), true, 'main workspace visibility wins')
+  assert.equal(gc.groupAttentionRoomVisible(false, true, true), true, 'active legacy fallback is visible')
+  assert.equal(gc.groupAttentionRoomVisible(false, false, true), false, 'inactive fallback is not this room')
+  assert.equal(gc.groupAttentionRoomVisible(false, true, false), false)
+
+  assert.equal(gc.showGroupAttentionMarker(true, true), false)
+  assert.equal(gc.showGroupAttentionMarker(true, false), true)
+  assert.equal(gc.showGroupAttentionMarker(false, false), false)
+})
+
+test('needs-you marker: pane visibility degrades safely across host versions', () => {
+  const gc = load(() => '(pass)')
+  const visible = { get: () => true }
+
+  assert.equal(gc.groupMainVisibilityAtom('Escalate', () => visible), visible)
+  assert.equal(gc.groupMainVisibilityAtom('Escalate', null).get(), false)
+  assert.equal(gc.groupMainVisibilityAtom('Escalate', () => undefined).get(), false)
+  assert.equal(
+    gc.groupMainVisibilityAtom('Escalate', () => {
+      throw new Error('unknown pane id')
+    }).get(),
+    false
+  )
 })
 
 test('turn transport is gateway-native (session RPCs) and hostile text rides verbatim', async () => {

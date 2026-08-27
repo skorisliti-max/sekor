@@ -14640,11 +14640,38 @@ function openGroupChat(group) {
   $groupChatWorkspace.set(group)
 }
 
+/** An attention marker is useful only while its room is elsewhere. The durable
+ * needs-you state stays set while the room is visible, so leaving the room
+ * reveals the marker again until the user replies or reopens it. */
+function showGroupAttentionMarker(needsYou, roomVisible) {
+  return Boolean(needsYou && !roomVisible)
+}
+
+function groupAttentionRoomVisible(mainVisible, active, fallbackVisible) {
+  return Boolean(mainVisible || (active && fallbackVisible))
+}
+
+function groupMainVisibilityAtom(group, paneVisibility = host.paneVisibility) {
+  if (typeof paneVisibility !== 'function') {
+    return atom(false)
+  }
+
+  try {
+    const visibility = paneVisibility(`plugin-workspace:${ID}:group:${slugify(group)}`)
+
+    return visibility && typeof visibility.get === 'function' ? visibility : atom(false)
+  } catch {
+    return atom(false)
+  }
+}
+
 /** One group chat as one quiet roster row. The room owns one visual identity;
  *  member details stay in its tooltip and workspace instead of competing
  *  with bot avatars in the narrow sidebar. */
 function GroupRow({ active, group, members, needsYou, onOpen, onDisband }) {
   const rooms = useValue($groupChats)
+  const $mainVisible = useMemo(() => groupMainVisibilityAtom(group), [group])
+  const mainVisible = useValue($mainVisible)
   const room = rooms[group] || { log: [] }
   const log = Array.isArray(room.log) ? room.log : []
   const last = log.length ? log[log.length - 1] : null
@@ -14658,6 +14685,8 @@ function GroupRow({ active, group, members, needsYou, onOpen, onDisband }) {
     : `${members.length} bots`
   const availableMembers = members.filter(member => botSourceStatus(member).available).length
   const availabilityLabel = `${availableMembers} of ${members.length} available`
+  const roomVisible = groupAttentionRoomVisible(mainVisible, active, shouldRenderGroupChatInPane(group))
+  const showAttention = showGroupAttentionMarker(needsYou, roomVisible)
 
   const row = jsxs('button', {
     type: 'button',
@@ -14714,12 +14743,11 @@ function GroupRow({ active, group, members, needsYou, onOpen, onDisband }) {
                 className: 'min-w-0 flex-1 truncate text-[0.8125rem] font-medium',
                 children: group
               }),
-              needsYou
+              showAttention
                 ? jsx(Tip, {
-                    label: 'A bot in this group chat needs your input',
-                    children: jsx(Codicon, {
-                      name: 'question',
-                      className: 'shrink-0 text-(--ui-accent)',
+                    label: 'Needs your input',
+                    children: jsx('span', {
+                      className: 'size-2 shrink-0 self-center rounded-full bg-(--ui-accent)',
                       'aria-label': 'Needs your input'
                     })
                   })
