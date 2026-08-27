@@ -475,24 +475,18 @@ def _resolve_active_profile_name() -> str:
 
     ``~/.hermes``              -> ``"default"``
     ``~/.hermes/profiles/X``  -> ``"X"``
+    symlink-overlay home whose members point into ``profiles/X`` -> ``"X"``
+    (#93862)
 
     Falls back to ``"default"`` on any resolution failure so the guard
     never raises into the tool path.
     """
     try:
-        home_real = _hermes_home_path().resolve()
-        root_real = _hermes_root_path().resolve()
-    except (OSError, RuntimeError):
+        from hermes_constants import profile_name_for_home
+
+        return profile_name_for_home(_hermes_home_path())
+    except Exception:
         return "default"
-    profiles_dir = root_real / "profiles"
-    try:
-        rel = home_real.relative_to(profiles_dir)
-        parts = rel.parts
-        if len(parts) >= 1:
-            return parts[0]
-    except ValueError:
-        pass
-    return "default"
 
 
 def classify_cross_profile_target(path: str) -> Optional[dict]:
@@ -518,13 +512,41 @@ def classify_cross_profile_target(path: str) -> Optional[dict]:
     except (OSError, RuntimeError):
         return None
 
+    # For a symlink-overlay home the env-derived root is the overlay itself,
+    # while write targets resolve through the symlinks into the BACKING root
+    # (#93862). The identity probe walks the overlay's symlinks, so it is
+    # computed lazily — only when classification actually needs it (target
+    # outside the env-derived root, or a scoped-area hit) — keeping the
+    # common bail-out paths free of the walk.
+    _identity: list = []
+
+    def _profile_identity() -> tuple:
+        if not _identity:
+            resolved = ("default", None)
+            try:
+                from hermes_constants import profile_identity_for_home
+
+                resolved = profile_identity_for_home(_hermes_home_path())
+            except Exception:
+                pass
+            _identity.append(resolved)
+        return _identity[0]
+
     target_profile: Optional[str] = None
     area: Optional[str] = None
 
     try:
         rel = target.relative_to(root_real)
     except ValueError:
-        return None
+        # Target not under the env-derived root — fall back to the backing
+        # root the active profile actually lives under, when one is known.
+        _, backing_root = _profile_identity()
+        if backing_root is None:
+            return None
+        try:
+            rel = target.relative_to(backing_root.resolve())
+        except (OSError, RuntimeError, ValueError):
+            return None
 
     parts = rel.parts
     if not parts:
@@ -545,7 +567,7 @@ def classify_cross_profile_target(path: str) -> Optional[dict]:
     else:
         return None
 
-    active_profile = _resolve_active_profile_name()
+    active_profile = _profile_identity()[0]
     if target_profile == active_profile:
         # In-profile write — not a cross-profile event.
         return None
