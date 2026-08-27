@@ -643,6 +643,36 @@ describe('assistant-ui streaming renderer', () => {
     expect(settled).not.toMatch(/\boverflow-hidden\b/)
   })
 
+  it('expanded thinking body does not swallow the wheel (#96094)', async () => {
+    // Manually expanded (not preview): the body has no max-h, so it must not be
+    // a scroll container — otherwise overscroll-contain swallows the wheel
+    // instead of chaining it to the thread viewport.
+    const { container, settle } = renderSettlingReasoning()
+
+    // Settle the turn first — the "Thought" button only exists after settling.
+    settle()
+    await waitFor(() => {
+      expect(within(container).getByRole('button', { name: /thought/i })).toBeTruthy()
+    })
+
+    // Collapse the preview, then manually expand it (userOpen=true, isPreview=false).
+    const toggle = within(container).getByRole('button', { name: /thought/i })
+    fireEvent.click(toggle)
+    await waitFor(() => {
+      expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    })
+    fireEvent.click(toggle)
+    await waitFor(() => {
+      expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    })
+
+    const expanded = container.querySelector('[data-slot="aui_thinking-body"]')?.className ?? ''
+
+    expect(expanded).not.toMatch(/\boverflow-auto\b/)
+    expect(expanded).not.toMatch(/\boverscroll-contain\b/)
+    expect(expanded).not.toMatch(/\bmax-h-40\b/)
+  })
+
   it('does not collapse a live thinking preview when the turn settles', async () => {
     const { container, settle } = renderSettlingReasoning()
     const toggle = within(container).getByRole('button', { name: /thinking/i })
