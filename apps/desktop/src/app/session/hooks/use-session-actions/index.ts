@@ -134,6 +134,12 @@ import { singleFlightSessionResume } from '../use-prompt-actions/single-flight-r
 
 import { pendingClarifyToolPayload, restorePendingClarifyFromSnapshot } from './restore-pending-clarify'
 import {
+  createPersistedDisplayTranscriptProvenance,
+  hasPersistedDisplayTranscriptProvenance,
+  suppressTranscriptForView,
+  withoutTranscriptProvenance
+} from './transcript-provenance'
+import {
   appendLiveSessionProjection,
   applyRuntimeInfo,
   applyStoredSessionPreviewRuntimeInfo,
@@ -168,6 +174,7 @@ interface SessionActionsOptions {
   ensureSessionState: (sessionId: string, storedSessionId?: string | null) => ClientSessionState
   getRouteToken: () => string
   getRoutedStoredSessionId: () => null | string
+  holdSessionTranscriptView?: (runtimeId: string) => () => void
   navigate: NavigateFunction
   onFreshDraftRouteIntent?: () => void
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
@@ -310,6 +317,7 @@ export function useSessionActions({
   ensureSessionState,
   getRouteToken,
   getRoutedStoredSessionId,
+  holdSessionTranscriptView,
   navigate,
   onFreshDraftRouteIntent,
   requestGateway,
@@ -987,6 +995,22 @@ export function useSessionActions({
               }
             : cachedState
 
+        const expectedProvenance = stored
+          ? createPersistedDisplayTranscriptProvenance({
+              lineageRootId: stored._lineage_root_id ?? null,
+              scope: sessionRestScope,
+              storedSessionId
+            })
+          : null
+
+        const hasValidProvenance = Boolean(
+          expectedProvenance && hasPersistedDisplayTranscriptProvenance(cachedViewState, expectedProvenance)
+        )
+
+        if (!hasValidProvenance) {
+          cachedViewState = withoutTranscriptProvenance(cachedViewState)
+        }
+
         if (resumedSameSelectedSession) {
           const messages = preserveLocalPendingTurnMessages(cachedViewState.messages, resumeStartMessages)
 
@@ -1014,13 +1038,100 @@ export function useSessionActions({
           // leaves Desktop showing only the pre-disconnect partial answer.
           const shouldRefreshPersistedTranscript = !isWatchWindow()
 
+          const suppressUnprovenWarmTranscript =
+            !resumedSameSelectedSession && shouldRefreshPersistedTranscript && !hasValidProvenance
+
+          const transcriptAuthorityEpochAtStart = cachedViewState.transcriptAuthorityEpoch ?? 0
+
+          let releaseHeldTranscriptView = suppressUnprovenWarmTranscript
+            ? holdSessionTranscriptView?.(cachedRuntimeId)
+            : undefined
+
+          const releaseTranscriptView = () => {
+            releaseHeldTranscriptView?.()
+            releaseHeldTranscriptView = undefined
+          }
+
+          const settleWarmWithoutActivation = async (): Promise<void> => {
+            const persisted = shouldRefreshPersistedTranscript
+              ? await getLatestSessionMessages(storedSessionId, sessionRestScope).catch(() => null)
+              : null
+
+            if (!isCurrentResume()) {
+              return
+            }
+
+            const currentState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)
+
+            if (!currentState || currentState.storedSessionId !== storedSessionId) {
+              releaseTranscriptView()
+
+              return
+            }
+
+            const currentStored = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
+
+            const currentExpectedProvenance = currentStored
+              ? createPersistedDisplayTranscriptProvenance({
+                  lineageRootId: currentStored._lineage_root_id ?? null,
+                  scope: sessionRestScope,
+                  storedSessionId
+                })
+              : null
+
+            const authorityEpochUnchanged =
+              (currentState.transcriptAuthorityEpoch ?? 0) === transcriptAuthorityEpochAtStart
+
+            const acceptedPersistedDisplayTranscript = Boolean(
+              persisted &&
+              persisted.session_id === storedSessionId &&
+              expectedProvenance &&
+              currentExpectedProvenance &&
+              authorityEpochUnchanged &&
+              hasPersistedDisplayTranscriptProvenance(
+                { transcriptProvenance: expectedProvenance },
+                currentExpectedProvenance
+              ) &&
+              (persisted.messages.length || currentState.messages.length === 0)
+            )
+
+            let persistedMessagesForCache: ChatMessage[] | null = null
+            let compatMessages = currentState.messages
+
+            if (acceptedPersistedDisplayTranscript && persisted) {
+              persistedMessagesForCache = graftRefreshedTailOntoBackfill(
+                toChatMessages(persisted.messages),
+                cachedViewState.messages
+              )
+              compatMessages = overlayConcurrentMessageChanges(
+                persistedMessagesForCache,
+                cachedViewState.messages,
+                currentState.messages
+              )
+            }
+
+            releaseTranscriptView()
+            updateSessionState(cachedRuntimeId, state => ({
+              ...state,
+              messages: compatMessages,
+              transcriptProvenance: acceptedPersistedDisplayTranscript ? (expectedProvenance ?? undefined) : undefined
+            }))
+
+            if (acceptedPersistedDisplayTranscript && persistedMessagesForCache) {
+              saveTranscriptTail(storedSessionId, persistedMessagesForCache, sessionRestScope)
+            }
+          }
+
           setFreshDraftReady(false)
           clearNotifications()
           setSelectedStoredSessionId(storedSessionId)
           selectedStoredSessionIdRef.current = storedSessionId
           setActiveSessionId(cachedRuntimeId)
           activeSessionIdRef.current = cachedRuntimeId
-          syncSessionStateToView(cachedRuntimeId, cachedViewState)
+          syncSessionStateToView(
+            cachedRuntimeId,
+            suppressTranscriptForView(cachedViewState, suppressUnprovenWarmTranscript)
+          )
           setCurrentCwdTransient(cachedViewState.cwd)
           // The warm cache IS this conversation's own workspace truth, so the
           // switch is already re-homed here. This claim cannot wait for
@@ -1060,6 +1171,8 @@ export function useSessionActions({
               if (usage) {
                 setCurrentUsage(current => ({ ...current, ...usage }))
               }
+
+              await settleWarmWithoutActivation()
 
               return
             }
@@ -1101,16 +1214,22 @@ export function useSessionActions({
               // HUD mode is exactly that) collapsed the whole conversation down
               // to the in-flight prompt until the turn finished and the
               // post-turn hydrate restored it.
-              let activatedMessages = activated.messages_omitted
+              let activatedMessages = hasValidProvenance
                 ? appendLiveSessionProjection(cachedViewState.messages, activated)
-                : activated.messages.length || activated.inflight || activated.queued
-                  ? reconcileAuthoritativeMessages(activated.messages, cachedViewState.messages, activated)
-                  : cachedViewState.messages
+                : activated.messages_omitted
+                  ? appendLiveSessionProjection(cachedViewState.messages, activated)
+                  : activated.messages.length || activated.inflight || activated.queued
+                    ? reconcileAuthoritativeMessages(activated.messages, cachedViewState.messages, activated)
+                    : cachedViewState.messages
 
               // #70449: never let the activate snapshot's stale running:false
               // rewind a turn that started while the RPC was in flight — read
               // the freshest cache entry, not the pre-await cachedViewState.
               const latestCachedState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)
+
+              if (!latestCachedState || latestCachedState.storedSessionId !== storedSessionId) {
+                return
+              }
 
               const busyChangedWhileActivating = Boolean(
                 latestCachedState?.busy &&
@@ -1134,7 +1253,7 @@ export function useSessionActions({
               // Once the attached transport reports a later terminal event,
               // that live state is authoritative and must not be overwritten
               // by the older `running` value after the REST request resolves.
-              const activatedLivenessState = updateSessionState(
+              updateSessionState(
                 cachedRuntimeId,
                 state => ({
                   ...state,
@@ -1160,7 +1279,6 @@ export function useSessionActions({
               busyRef.current = running
               setBusy(running)
               setAwaitingResponse(running && !pendingClarify)
-              syncSessionStateToView(cachedRuntimeId, activatedLivenessState)
 
               // session.activate is the ordering barrier for reconnect recovery:
               // it atomically rebinds a running turn before returning. If the
@@ -1178,12 +1296,27 @@ export function useSessionActions({
               // which is intentionally smaller than the user-visible conversation.
               // Reconcile its in-flight/queued tail onto the complete transcript
               // instead of replacing durable history while the turn is running.
+              let acceptedPersistedDisplayTranscript = false
+              let appliedPersistedDisplayTranscript = false
+
+              let authorityEpochUnchanged =
+                (latestCachedState.transcriptAuthorityEpoch ?? 0) === transcriptAuthorityEpochAtStart
+
               if (persistedTranscriptPromise) {
                 const persisted = await persistedTranscriptPromise
 
                 if (!isCurrentResume()) {
                   return
                 }
+
+                const currentAuthorityState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)
+
+                if (!currentAuthorityState || currentAuthorityState.storedSessionId !== storedSessionId) {
+                  return
+                }
+
+                authorityEpochUnchanged =
+                  (currentAuthorityState.transcriptAuthorityEpoch ?? 0) === transcriptAuthorityEpochAtStart
 
                 const activatedStoredSessionId = activated.session_key || activated.resumed
 
@@ -1200,9 +1333,12 @@ export function useSessionActions({
                 // already prevents for the activate payload itself).
                 if (
                   persisted &&
+                  authorityEpochUnchanged &&
                   persistedMatchesActivatedSession &&
                   (persisted.messages.length || !activatedMessages.length)
                 ) {
+                  appliedPersistedDisplayTranscript = true
+
                   // The REST hydration is a newest-tail page; graft it onto any
                   // older pages the previous view already backfilled so
                   // re-activating a scrolled-back session keeps its history.
@@ -1225,12 +1361,49 @@ export function useSessionActions({
                     previousMessages,
                     liveProjection
                   )
+
+                  const currentStored = $sessions
+                    .get()
+                    .find(session => sessionMatchesStoredId(session, storedSessionId))
+
+                  const currentExpectedProvenance = currentStored
+                    ? createPersistedDisplayTranscriptProvenance({
+                        lineageRootId: currentStored._lineage_root_id ?? null,
+                        scope: sessionRestScope,
+                        storedSessionId
+                      })
+                    : null
+
+                  acceptedPersistedDisplayTranscript = Boolean(
+                    expectedProvenance &&
+                    currentExpectedProvenance &&
+                    hasPersistedDisplayTranscriptProvenance(
+                      { transcriptProvenance: expectedProvenance },
+                      currentExpectedProvenance
+                    ) &&
+                    authorityEpochUnchanged &&
+                    persisted.session_id === storedSessionId &&
+                    activatedStoredSessionId === storedSessionId
+                  )
                 }
               }
 
-              const currentMessages = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)?.messages
+              const currentAuthorityState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId)
 
-              if (currentMessages) {
+              if (!currentAuthorityState || currentAuthorityState.storedSessionId !== storedSessionId) {
+                return
+              }
+
+              authorityEpochUnchanged =
+                (currentAuthorityState.transcriptAuthorityEpoch ?? 0) === transcriptAuthorityEpochAtStart
+
+              const currentMessages = currentAuthorityState.messages
+
+              if (!authorityEpochUnchanged) {
+                activatedMessages = currentMessages
+                acceptedPersistedDisplayTranscript = false
+                appliedPersistedDisplayTranscript = false
+              } else {
                 activatedMessages = overlayConcurrentMessageChanges(
                   activatedMessages,
                   cachedViewState.messages,
@@ -1253,41 +1426,46 @@ export function useSessionActions({
               const visibleActivatedMessages =
                 pendingClarifyProjection?.messages ?? clearedClarifyProjection?.messages ?? activatedMessages
 
-              const activatedState = updateSessionState(
-                cachedRuntimeId,
-                state => ({
-                  ...state,
-                  messages: visibleActivatedMessages,
-                  ...(pendingClarifyProjection
-                    ? {
-                        awaitingResponse: false,
-                        sawAssistantPayload: true,
-                        streamId: pendingClarifyProjection.streamId
-                      }
-                    : {}),
-                  ...(clearedClarifyProjection
-                    ? {
-                        streamId: state.busy ? (clearedClarifyProjection.streamId ?? state.streamId) : null
-                      }
-                    : {})
-                }),
-                storedSessionId
-              )
+              releaseTranscriptView()
+              updateSessionState(cachedRuntimeId, state => ({
+                ...state,
+                messages: visibleActivatedMessages,
+                transcriptProvenance: acceptedPersistedDisplayTranscript
+                  ? (expectedProvenance ?? undefined)
+                  : appliedPersistedDisplayTranscript
+                    ? undefined
+                    : hasValidProvenance && authorityEpochUnchanged
+                      ? (expectedProvenance ?? undefined)
+                      : undefined,
+                ...(pendingClarifyProjection
+                  ? {
+                      awaitingResponse: false,
+                      sawAssistantPayload: true,
+                      streamId: pendingClarifyProjection.streamId
+                    }
+                  : {}),
+                ...(clearedClarifyProjection
+                  ? {
+                      streamId: state.busy ? (clearedClarifyProjection.streamId ?? state.streamId) : null
+                    }
+                  : {})
+              }))
 
-              syncSessionStateToView(cachedRuntimeId, activatedState)
               // Cache backend transcript truth only. The pending/running bit and
               // any synthetic clarify row are a live resume projection and must
               // not survive after the server-side request expires.
-              saveTranscriptTail(
-                storedSessionId,
-                stripPendingClarifyProjectionForCache(
-                  activatedMessages,
-                  pendingClarify?.requestId ??
-                    pendingClarifyState.cleared?.requestId ??
-                    $clarifyRequests.get()[cachedRuntimeId]?.requestId
-                ),
-                sessionRestScope
-              )
+              if (authorityEpochUnchanged) {
+                saveTranscriptTail(
+                  storedSessionId,
+                  stripPendingClarifyProjectionForCache(
+                    activatedMessages,
+                    pendingClarify?.requestId ??
+                      pendingClarifyState.cleared?.requestId ??
+                      $clarifyRequests.get()[cachedRuntimeId]?.requestId
+                  ),
+                  sessionRestScope
+                )
+              }
 
               return
             }
@@ -1304,12 +1482,16 @@ export function useSessionActions({
             }
 
             if (!isSessionGoneError(error)) {
+              await settleWarmWithoutActivation()
+
               return
             }
 
             runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
             sessionStateByRuntimeIdRef.current.delete(cachedRuntimeId)
             dropSessionState(cachedRuntimeId)
+          } finally {
+            releaseTranscriptView()
           }
         }
       }
@@ -1370,6 +1552,14 @@ export function useSessionActions({
 
       const stored =
         $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId)) ?? storedForProfile
+
+      const expectedProvenance = stored
+        ? createPersistedDisplayTranscriptProvenance({
+            lineageRootId: stored._lineage_root_id ?? null,
+            scope: sessionRestScope,
+            storedSessionId
+          })
+        : null
 
       applyStoredSessionPreviewRuntimeInfo(stored, storedSessionId)
 
@@ -1478,6 +1668,28 @@ export function useSessionActions({
 
         const prefetchMatchesResumedSession =
           !prefetchedStoredSessionId || !resumedStoredSessionId || prefetchedStoredSessionId === resumedStoredSessionId
+
+        const currentStored = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
+
+        const currentExpectedProvenance = currentStored
+          ? createPersistedDisplayTranscriptProvenance({
+              lineageRootId: currentStored._lineage_root_id ?? null,
+              scope: sessionRestScope,
+              storedSessionId
+            })
+          : null
+
+        const acceptedPersistedDisplayTranscript = Boolean(
+          prefetchApplied &&
+          expectedProvenance &&
+          currentExpectedProvenance &&
+          hasPersistedDisplayTranscriptProvenance(
+            { transcriptProvenance: expectedProvenance },
+            currentExpectedProvenance
+          ) &&
+          prefetchedResult?.session_id === storedSessionId &&
+          resumedStoredSessionId === storedSessionId
+        )
 
         const hasLiveProjection = Boolean(resumed.inflight || resumed.queued)
 
@@ -1635,6 +1847,7 @@ export function useSessionActions({
             ...state,
             ...(runtimeInfo ?? {}),
             messages: visibleMessagesForView,
+            transcriptProvenance: acceptedPersistedDisplayTranscript ? (expectedProvenance ?? undefined) : undefined,
             busy: resumedRunning,
             awaitingResponse: resumedRunning && !recoveredInFlightTail,
             // Backend reported this turn running at resume time — live proof.
@@ -1854,6 +2067,7 @@ export function useSessionActions({
       activeSessionIdRef,
       busyRef,
       copy,
+      holdSessionTranscriptView,
       requestGateway,
       resetViewSync,
       runtimeIdByStoredSessionIdRef,

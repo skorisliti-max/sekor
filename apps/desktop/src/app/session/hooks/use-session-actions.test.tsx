@@ -73,6 +73,8 @@ import {
 import { requestForSessionProfile, type SessionProfileRoute } from '@/store/session-request-router'
 import { $sessionTiles, sessionTileOwnerRoute } from '@/store/session-states'
 import { $sessionSeenCounts, $unreadFinishedMarkers } from '@/store/session-unread'
+import { dropTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
+import { isWatchWindow } from '@/store/windows'
 
 import sessionResumeActiveTurn from '../../../../../../tests/fixtures/session-resume-active-turn.json'
 import { deferred } from '../../../test/deferred'
@@ -80,6 +82,10 @@ import { sessionRoute } from '../../routes'
 import type { ClientSessionState } from '../../types'
 
 import { useSessionActions } from './use-session-actions'
+import {
+  createPersistedDisplayTranscriptProvenance,
+  suppressTranscriptForView
+} from './use-session-actions/transcript-provenance'
 import { useSessionStateCache } from './use-session-state-cache'
 
 vi.mock('@/hermes', async importOriginal => ({
@@ -110,6 +116,11 @@ vi.mock('@/components/pane-shell/tree/store', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   noteActiveTreeGroup: vi.fn(),
   revealTreePane: vi.fn()
+}))
+
+vi.mock('@/store/windows', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  isWatchWindow: vi.fn(() => false)
 }))
 
 const RUNTIME_SESSION_ID = 'rt-new-001'
@@ -729,6 +740,7 @@ describe('createBackendSessionForSend profile routing', () => {
 // succeeds must NOT leave the flag armed.
 function ResumeHarness({
   onStateUpdate,
+  onViewSync,
   onReady,
   requestGateway,
   runtimeIdByStoredSessionIdRef,
@@ -736,6 +748,7 @@ function ResumeHarness({
   sessionStateByRuntimeIdRef
 }: {
   onStateUpdate?: (sessionId: string, state: ClientSessionState) => void
+  onViewSync?: (sessionId: string, state: ClientSessionState) => void
   onReady: (
     resume: (storedSessionId: string, replaceRoute?: boolean, ownerRoute?: SessionProfileRoute) => Promise<unknown>
   ) => void
@@ -747,6 +760,21 @@ function ResumeHarness({
   const ref = <T,>(value: T): MutableRefObject<T> => ({ current: value })
   const runtimeMapRef = runtimeIdByStoredSessionIdRef ?? ref(new Map<string, string>())
   const stateMapRef = sessionStateByRuntimeIdRef ?? ref(new Map<string, ClientSessionState>())
+  const transcriptViewGateRef = useRef(new Map<string, symbol>())
+
+  const holdSessionTranscriptView = (runtimeId: string): (() => void) => {
+    const token = Symbol(runtimeId)
+    transcriptViewGateRef.current.set(runtimeId, token)
+
+    return () => {
+      if (transcriptViewGateRef.current.get(runtimeId) === token) {
+        transcriptViewGateRef.current.delete(runtimeId)
+      }
+    }
+  }
+
+  const projectViewState = (sessionId: string, state: ClientSessionState) =>
+    suppressTranscriptForView(state, transcriptViewGateRef.current.has(sessionId))
 
   const actions = useSessionActions({
     activeSessionId: null,
@@ -756,6 +784,7 @@ function ResumeHarness({
     ensureSessionState: () => ({}) as ClientSessionState,
     getRouteToken: () => 'token',
     getRoutedStoredSessionId: () => null,
+    holdSessionTranscriptView,
     navigate: vi.fn() as never,
     requestGateway,
     resetViewSync: vi.fn(),
@@ -763,7 +792,7 @@ function ResumeHarness({
     selectedStoredSessionId,
     selectedStoredSessionIdRef: ref<string | null>(selectedStoredSessionId),
     sessionStateByRuntimeIdRef: stateMapRef,
-    syncSessionStateToView: vi.fn(),
+    syncSessionStateToView: (sessionId, state) => onViewSync?.(sessionId, projectViewState(sessionId, state)),
     updateSessionState: (sessionId, updater, storedSessionId) => {
       // Full default shape (not a bare {} cast) so seeded/derived fields like
       // turnStartedAt behave as in production state updates.
@@ -772,6 +801,9 @@ function ResumeHarness({
 
       stateMapRef.current.set(sessionId, next)
       onStateUpdate?.(sessionId, next)
+      // Production useSessionStateCache publishes every changed active state
+      // to the primary view as part of updateSessionState itself.
+      onViewSync?.(sessionId, projectViewState(sessionId, next))
 
       return next
     }
@@ -2010,6 +2042,7 @@ describe('resumeSession warm-cache mapping integrity', () => {
     // not-called assertions below only see this describe's traffic.
     vi.mocked(requestGatewayForProfile).mockReset()
     vi.mocked(requestGatewayForAgent).mockReset()
+    vi.mocked(isWatchWindow).mockReset().mockReturnValue(false)
   })
 
   afterEach(() => {
@@ -2331,6 +2364,1012 @@ describe('resumeSession warm-cache mapping integrity', () => {
     })
     await resumePromise
     expect($messages.get()).toHaveLength(500)
+  })
+
+  it('mints transcript provenance after an identity-validated cold REST hydrate', async () => {
+    setSessions([
+      storedSession({
+        _lineage_root_id: 'root-A',
+        id: 'stored-A',
+        message_count: 2
+      })
+    ])
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({
+      messages: [
+        { content: 'cold prompt', role: 'user', timestamp: 1 },
+        { content: 'cold answer', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'stored-A'
+    } as never)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [],
+          messages_omitted: true,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map()
+    }
+
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        requestGateway={requestGateway}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+    await resume!('stored-A', true)
+
+    const resumedState = sessionStateByRuntimeIdRef.current.get('rt-A')
+    expect(JSON.stringify(resumedState?.messages)).toContain('cold prompt')
+    expect(resumedState?.transcriptProvenance).toEqual(
+      createPersistedDisplayTranscriptProvenance({
+        lineageRootId: 'root-A',
+        scope: undefined,
+        storedSessionId: 'stored-A'
+      })
+    )
+  })
+
+  it.each(['missing REST identity', 'wrong REST identity', 'wrong resume identity'] as const)(
+    'keeps a cold transcript unproven for %s',
+    async identityMode => {
+      setSessions([
+        storedSession({
+          _lineage_root_id: 'root-A',
+          id: 'stored-A',
+          message_count: 2
+        })
+      ])
+      vi.mocked(getLatestSessionMessages).mockResolvedValue({
+        messages: [
+          { content: 'cold prompt', role: 'user', timestamp: 1 },
+          { content: 'cold answer', role: 'assistant', timestamp: 2 }
+        ],
+        ...(identityMode === 'missing REST identity'
+          ? {}
+          : { session_id: identityMode === 'wrong REST identity' ? 'stored-B' : 'stored-A' })
+      } as never)
+
+      const requestGateway = vi.fn(async (method: string) => {
+        if (method === 'session.resume') {
+          return {
+            info: {},
+            message_count: 2,
+            messages: [
+              { content: 'runtime prompt', role: 'user', timestamp: 1 },
+              { content: 'runtime answer', role: 'assistant', timestamp: 2 }
+            ],
+            resumed: identityMode === 'wrong resume identity' ? 'stored-B' : 'stored-A',
+            running: false,
+            session_id: 'rt-A',
+            session_key: identityMode === 'wrong resume identity' ? 'stored-B' : 'stored-A'
+          } as never
+        }
+
+        return {} as never
+      })
+
+      const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+        current: new Map()
+      }
+
+      let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+      render(
+        <ResumeHarness
+          onReady={ready => (resume = ready)}
+          requestGateway={requestGateway}
+          sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+        />
+      )
+      await waitFor(() => expect(resume).not.toBeNull())
+      await resume!('stored-A', true)
+
+      const resumedState = sessionStateByRuntimeIdRef.current.get('rt-A')
+      expect(resumedState).toBeDefined()
+      expect(resumedState?.transcriptProvenance).toBeUndefined()
+    }
+  )
+
+  it('keeps a cold watch-window transcript unproven without REST authority', async () => {
+    vi.mocked(isWatchWindow).mockReturnValue(true)
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [
+            { content: 'watch prompt', role: 'user', timestamp: 1 },
+            { content: 'watch answer', role: 'assistant', timestamp: 2 }
+          ],
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map()
+    }
+
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        requestGateway={requestGateway}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+    await resume!('stored-A', true)
+
+    expect(getLatestSessionMessages).not.toHaveBeenCalled()
+    expect(sessionStateByRuntimeIdRef.current.get('rt-A')?.transcriptProvenance).toBeUndefined()
+  })
+
+  it('does not infer proof from a cold durable-tail paint before REST authority', async () => {
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+    saveTranscriptTail(
+      'stored-A',
+      [
+        { id: 'tail-user', parts: [{ text: 'tail prompt', type: 'text' }], role: 'user' },
+        { id: 'tail-assistant', parts: [{ text: 'tail answer', type: 'text' }], role: 'assistant' }
+      ],
+      undefined
+    )
+
+    const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+    const resumed = deferred<SessionResumeResponse>()
+    vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+    const requestGateway = vi.fn((method: string) => {
+      if (method === 'session.resume') {
+        return resumed.promise as never
+      }
+
+      return Promise.resolve({}) as never
+    })
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map()
+    }
+
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        requestGateway={requestGateway}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+    const resumePromise = resume!('stored-A', true)
+
+    await waitFor(() => expect(JSON.stringify($messages.get())).toContain('tail prompt'))
+    expect(sessionStateByRuntimeIdRef.current.size).toBe(0)
+
+    persisted.resolve({
+      messages: [
+        { content: 'persisted prompt', role: 'user', timestamp: 1 },
+        { content: 'persisted answer', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'stored-A'
+    })
+    resumed.resolve({
+      info: {},
+      message_count: 2,
+      messages: [],
+      messages_omitted: true,
+      resumed: 'stored-A',
+      running: false,
+      session_id: 'rt-A',
+      session_key: 'stored-A'
+    })
+    await resumePromise
+
+    expect(sessionStateByRuntimeIdRef.current.get('rt-A')?.transcriptProvenance).toEqual(
+      createPersistedDisplayTranscriptProvenance({
+        lineageRootId: 'root-A',
+        scope: undefined,
+        storedSessionId: 'stored-A'
+      })
+    )
+    dropTranscriptTail('stored-A', undefined)
+  })
+
+  it('does not publish an unproven warm transcript before persisted authority settles', async () => {
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      {
+        id: 'cached-user',
+        parts: [{ text: 'recent prompt', type: 'text' }],
+        role: 'user',
+        timestamp: 3
+      },
+      {
+        id: 'cached-assistant',
+        parts: [{ text: 'recent answer', type: 'text' }],
+        role: 'assistant',
+        timestamp: 4
+      }
+    ]
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    setSessions([
+      storedSession({
+        _lineage_root_id: 'root-A',
+        id: 'stored-A',
+        message_count: 4
+      })
+    ])
+
+    const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+    vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [],
+          messages_omitted: true,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    const resumePromise = resume!('stored-A', true)
+
+    await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+    expect(viewSnapshots.every(snapshot => snapshot.messages.length === 0)).toBe(true)
+    expect(sessionStateByRuntimeIdRef.current.get('rt-A')?.messages).toHaveLength(2)
+
+    persisted.resolve({
+      messages: [
+        { content: 'older prompt', role: 'user', timestamp: 1 },
+        { content: 'older answer', role: 'assistant', timestamp: 2 },
+        { content: 'recent prompt', role: 'user', timestamp: 3 },
+        { content: 'recent answer', role: 'assistant', timestamp: 4 }
+      ],
+      session_id: 'stored-A'
+    })
+    await resumePromise
+
+    const transcriptPublications = viewSnapshots.filter(snapshot => snapshot.messages.length > 0)
+    expect(transcriptPublications).toHaveLength(1)
+    expect(JSON.stringify(transcriptPublications[0].messages)).toContain('older prompt')
+    expect(transcriptPublications[0].transcriptProvenance).toEqual(
+      createPersistedDisplayTranscriptProvenance({
+        lineageRootId: 'root-A',
+        scope: undefined,
+        storedSessionId: 'stored-A'
+      })
+    )
+  })
+
+  it.each(['rewrite', 'stored-id rotation'] as const)(
+    'does not apply or mint an older REST proof after a concurrent %s',
+    async mutation => {
+      const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+        current: new Map([['stored-A', 'rt-A']])
+      }
+
+      const state = clientState('stored-A')
+      state.messages = [
+        { id: 'cached-user', parts: [{ text: 'cached prompt', type: 'text' }], role: 'user' },
+        { id: 'cached-assistant', parts: [{ text: 'cached answer', type: 'text' }], role: 'assistant' }
+      ]
+
+      const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+        current: new Map([['rt-A', state]])
+      }
+
+      setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+      const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+      vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+      const requestGateway = vi.fn(async (method: string) => {
+        if (method === 'session.activate') {
+          return {
+            info: {},
+            message_count: 2,
+            messages: [],
+            messages_omitted: true,
+            resumed: 'stored-A',
+            running: false,
+            session_id: 'rt-A',
+            session_key: 'stored-A'
+          } as never
+        }
+
+        return {} as never
+      })
+
+      let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+      render(
+        <ResumeHarness
+          onReady={ready => (resume = ready)}
+          requestGateway={requestGateway}
+          runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+          sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+        />
+      )
+      await waitFor(() => expect(resume).not.toBeNull())
+      const resumePromise = resume!('stored-A', true)
+      await waitFor(() => expect(getLatestSessionMessages).toHaveBeenCalledTimes(1))
+
+      const current = sessionStateByRuntimeIdRef.current.get('rt-A')!
+
+      const nextEpoch =
+        ((current as ClientSessionState & { transcriptAuthorityEpoch?: number }).transcriptAuthorityEpoch ?? 0) + 1
+
+      sessionStateByRuntimeIdRef.current.set('rt-A', {
+        ...current,
+        ...(mutation === 'rewrite'
+          ? {
+              messages: [{ id: 'rewritten-user', parts: [{ text: 'rewritten prompt', type: 'text' }], role: 'user' }]
+            }
+          : { storedSessionId: 'stored-A-next' }),
+        transcriptAuthorityEpoch: nextEpoch,
+        transcriptProvenance: undefined
+      } as ClientSessionState)
+
+      persisted.resolve({
+        messages: [
+          { content: 'persisted prompt', role: 'user', timestamp: 1 },
+          { content: 'persisted answer', role: 'assistant', timestamp: 2 }
+        ],
+        session_id: 'stored-A'
+      })
+      await resumePromise
+
+      const finalState = sessionStateByRuntimeIdRef.current.get('rt-A')!
+      expect(finalState.transcriptProvenance).toBeUndefined()
+
+      if (mutation === 'rewrite') {
+        expect(JSON.stringify(finalState.messages)).toContain('rewritten prompt')
+      } else {
+        expect(finalState.storedSessionId).toBe('stored-A-next')
+      }
+    }
+  )
+
+  it.each(['Method not found', 'request timed out: session.activate'])(
+    'hydrates an unproven warm transcript after activation fails with %s',
+    async activationError => {
+      const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+        current: new Map([['stored-A', 'rt-A']])
+      }
+
+      const state = clientState('stored-A')
+      state.messages = [
+        { id: 'cached-user', parts: [{ text: 'cached prompt', type: 'text' }], role: 'user' },
+        { id: 'cached-assistant', parts: [{ text: 'cached answer', type: 'text' }], role: 'assistant' }
+      ]
+
+      const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+        current: new Map([['rt-A', state]])
+      }
+
+      setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+      vi.mocked(getLatestSessionMessages).mockResolvedValue({
+        messages: [
+          { content: 'persisted prompt', role: 'user', timestamp: 1 },
+          { content: 'persisted answer', role: 'assistant', timestamp: 2 }
+        ],
+        session_id: 'stored-A'
+      })
+
+      const requestGateway = vi.fn(async (method: string) => {
+        if (method === 'session.activate') {
+          throw new Error(activationError)
+        }
+
+        if (method === 'session.usage') {
+          return { input: 1, output: 2, total: 3 } as never
+        }
+
+        return {} as never
+      })
+
+      const viewSnapshots: ClientSessionState[] = []
+      let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+      render(
+        <ResumeHarness
+          onReady={ready => (resume = ready)}
+          onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+          requestGateway={requestGateway}
+          runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+          sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+        />
+      )
+      await waitFor(() => expect(resume).not.toBeNull())
+      await resume!('stored-A', true)
+
+      expect(getLatestSessionMessages).toHaveBeenCalledWith('stored-A', undefined)
+      expect(JSON.stringify(viewSnapshots.at(-1)?.messages)).toContain('persisted prompt')
+      expect(viewSnapshots.at(-1)?.transcriptProvenance).toEqual(
+        createPersistedDisplayTranscriptProvenance({
+          lineageRootId: 'root-A',
+          scope: undefined,
+          storedSessionId: 'stored-A'
+        })
+      )
+    }
+  )
+
+  it('releases an unproven cached fallback after activation and REST both fail', async () => {
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      { id: 'cached-user', parts: [{ text: 'cached fallback prompt', type: 'text' }], role: 'user' },
+      { id: 'cached-assistant', parts: [{ text: 'cached fallback answer', type: 'text' }], role: 'assistant' }
+    ]
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+    vi.mocked(getLatestSessionMessages).mockRejectedValue(new Error('REST unavailable'))
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        throw new Error('request timed out: session.activate')
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+    await resume!('stored-A', true)
+
+    expect(getLatestSessionMessages).toHaveBeenCalledWith('stored-A', undefined)
+    expect(JSON.stringify(viewSnapshots.at(-1)?.messages)).toContain('cached fallback prompt')
+    expect(viewSnapshots.at(-1)?.transcriptProvenance).toBeUndefined()
+  })
+
+  it('publishes a matching proven warm transcript immediately', async () => {
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      { id: 'cached-user', parts: [{ text: 'proven prompt', type: 'text' }], role: 'user' },
+      { id: 'cached-assistant', parts: [{ text: 'proven answer', type: 'text' }], role: 'assistant' }
+    ]
+    state.transcriptProvenance = createPersistedDisplayTranscriptProvenance({
+      lineageRootId: 'root-A',
+      scope: undefined,
+      storedSessionId: 'stored-A'
+    })
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+
+    const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+    vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [],
+          messages_omitted: true,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    const resumePromise = resume!('stored-A', true)
+
+    await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+    expect(JSON.stringify(viewSnapshots[0].messages)).toContain('proven prompt')
+    expect(viewSnapshots[0].transcriptProvenance).toEqual(state.transcriptProvenance)
+
+    persisted.resolve({
+      messages: [
+        { content: 'proven prompt', role: 'user', timestamp: 1 },
+        { content: 'proven answer', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'stored-A'
+    })
+    await resumePromise
+
+    expect(viewSnapshots.at(-1)?.transcriptProvenance).toEqual(state.transcriptProvenance)
+  })
+
+  it('keeps a proven persisted base when activation returns runtime messages and REST fails', async () => {
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      { id: 'cached-user', parts: [{ text: 'proven prompt', type: 'text' }], role: 'user' },
+      { id: 'cached-assistant', parts: [{ text: 'proven answer', type: 'text' }], role: 'assistant' }
+    ]
+    state.transcriptProvenance = createPersistedDisplayTranscriptProvenance({
+      lineageRootId: 'root-A',
+      scope: undefined,
+      storedSessionId: 'stored-A'
+    })
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+    vi.mocked(getLatestSessionMessages).mockRejectedValue(new Error('REST unavailable'))
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [
+            { content: 'runtime-only prompt', role: 'user', timestamp: 3 },
+            { content: 'runtime-only answer', role: 'assistant', timestamp: 4 }
+          ],
+          messages_omitted: false,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+    await resume!('stored-A', true)
+
+    expect(JSON.stringify(viewSnapshots.at(-1)?.messages)).toContain('proven prompt')
+    expect(JSON.stringify(viewSnapshots.at(-1)?.messages)).not.toContain('runtime-only prompt')
+    expect(viewSnapshots.at(-1)?.transcriptProvenance).toEqual(state.transcriptProvenance)
+  })
+
+  it.each([
+    ['missing', null],
+    ['wrong connection', { connectionId: 'remote-B' }],
+    ['wrong profile', { profile: 'work' }],
+    ['wrong stored session', { storedSessionId: 'stored-B' }],
+    ['wrong lineage', { lineageRootId: 'root-B' }],
+    ['malformed', { source: 'runtime' }]
+  ] as const)('rejects a %s warm transcript proof before authority settles', async (_label, override) => {
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      { id: 'cached-user', parts: [{ text: 'unproven prompt', type: 'text' }], role: 'user' },
+      { id: 'cached-assistant', parts: [{ text: 'unproven answer', type: 'text' }], role: 'assistant' }
+    ]
+
+    if (override) {
+      state.transcriptProvenance = {
+        ...createPersistedDisplayTranscriptProvenance({
+          lineageRootId: 'root-A',
+          scope: undefined,
+          storedSessionId: 'stored-A'
+        }),
+        ...override
+      } as never
+    }
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+
+    const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+    vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [],
+          messages_omitted: true,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    const resumePromise = resume!('stored-A', true)
+
+    await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+    expect(viewSnapshots.every(snapshot => snapshot.messages.length === 0)).toBe(true)
+
+    persisted.resolve({
+      messages: [
+        { content: 'unproven prompt', role: 'user', timestamp: 1 },
+        { content: 'unproven answer', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'stored-A'
+    })
+    await resumePromise
+
+    expect(viewSnapshots.at(-1)?.messages).toHaveLength(2)
+  })
+
+  it('rejects proof from another owner when stored session ids are profile-local', async () => {
+    const ownerRoute: SessionProfileRoute = {
+      connectionId: 'remote-A',
+      mode: 'remote',
+      profile: 'default'
+    }
+
+    const ownedRow = storedSession({
+      _lineage_root_id: 'root-A',
+      connection_id: 'remote-A',
+      id: 'stored-A',
+      message_count: 2,
+      profile: 'default'
+    })
+
+    setSessions([
+      ownedRow,
+      storedSession({
+        _lineage_root_id: 'root-A',
+        connection_id: 'remote-B',
+        id: 'stored-A',
+        message_count: 2,
+        profile: 'default'
+      })
+    ])
+    vi.mocked(getSession).mockResolvedValue(ownedRow)
+
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      { id: 'cached-user', parts: [{ text: 'remote prompt', type: 'text' }], role: 'user' },
+      { id: 'cached-assistant', parts: [{ text: 'remote answer', type: 'text' }], role: 'assistant' }
+    ]
+    state.transcriptProvenance = createPersistedDisplayTranscriptProvenance({
+      lineageRootId: 'root-A',
+      scope: { connectionId: 'remote-B', profile: 'default' },
+      storedSessionId: 'stored-A'
+    })
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+    vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method) => {
+      if (method === 'session.activate') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [],
+          messages_omitted: true,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+
+    let resume:
+      null | ((storedSessionId: string, replaceRoute?: boolean, ownerRoute?: SessionProfileRoute) => Promise<unknown>) =
+      null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    const resumePromise = resume!('stored-A', true, ownerRoute)
+
+    await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+    expect(viewSnapshots.every(snapshot => snapshot.messages.length === 0)).toBe(true)
+    expect(getLatestSessionMessages).toHaveBeenCalledWith('stored-A', {
+      connectionId: 'remote-A',
+      profile: 'default'
+    })
+
+    persisted.resolve({
+      messages: [
+        { content: 'remote prompt', role: 'user', timestamp: 1 },
+        { content: 'remote answer', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'stored-A'
+    })
+    await resumePromise
+  })
+
+  it.each(['request failure', 'identity mismatch', 'empty race'] as const)(
+    'publishes an unproven cache only after persisted refresh fails: %s',
+    async failureMode => {
+      const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+        current: new Map([['stored-A', 'rt-A']])
+      }
+
+      const state = clientState('stored-A')
+      state.messages = [
+        { id: 'cached-user', parts: [{ text: 'cached prompt', type: 'text' }], role: 'user' },
+        { id: 'cached-assistant', parts: [{ text: 'cached answer', type: 'text' }], role: 'assistant' }
+      ]
+
+      const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+        current: new Map([['rt-A', state]])
+      }
+
+      setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 2 })])
+
+      const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+      vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+      const requestGateway = vi.fn(async (method: string) => {
+        if (method === 'session.activate') {
+          return {
+            info: {},
+            message_count: 2,
+            messages: [],
+            messages_omitted: true,
+            resumed: 'stored-A',
+            running: false,
+            session_id: 'rt-A',
+            session_key: 'stored-A'
+          } as never
+        }
+
+        return {} as never
+      })
+
+      const viewSnapshots: ClientSessionState[] = []
+      let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+      render(
+        <ResumeHarness
+          onReady={ready => (resume = ready)}
+          onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+          requestGateway={requestGateway}
+          runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+          sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+        />
+      )
+      await waitFor(() => expect(resume).not.toBeNull())
+
+      const resumePromise = resume!('stored-A', true)
+
+      await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+      expect(viewSnapshots.every(snapshot => snapshot.messages.length === 0)).toBe(true)
+
+      const latestState = sessionStateByRuntimeIdRef.current.get('rt-A')!
+      sessionStateByRuntimeIdRef.current.set('rt-A', {
+        ...latestState,
+        messages: [
+          ...latestState.messages,
+          { id: 'live-user', parts: [{ text: 'live update', type: 'text' }], role: 'user' }
+        ]
+      })
+
+      if (failureMode === 'request failure') {
+        persisted.reject(new Error('backend unavailable'))
+      } else if (failureMode === 'identity mismatch') {
+        persisted.resolve({
+          messages: [{ content: 'wrong session', role: 'user', timestamp: 1 }],
+          session_id: 'stored-B'
+        })
+      } else {
+        persisted.resolve({ messages: [], session_id: 'stored-A' })
+      }
+
+      await resumePromise
+
+      const transcriptPublications = viewSnapshots.filter(snapshot => snapshot.messages.length > 0)
+      expect(transcriptPublications).toHaveLength(1)
+      expect(JSON.stringify(transcriptPublications[0].messages)).toContain('live update')
+      expect(transcriptPublications[0].transcriptProvenance).toBeUndefined()
+    }
+  )
+
+  it('does not blank a same-selected-session re-resume', async () => {
+    const runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>> = {
+      current: new Map([['stored-A', 'rt-A']])
+    }
+
+    const state = clientState('stored-A')
+    state.messages = [
+      { id: 'cached-user', parts: [{ text: 'active prompt', type: 'text' }], role: 'user' },
+      { id: 'cached-assistant', parts: [{ text: 'active answer', type: 'text' }], role: 'assistant' }
+    ]
+
+    const sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['rt-A', state]])
+    }
+
+    setSessions([storedSession({ id: 'stored-A', message_count: 2 })])
+    const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
+    vi.mocked(getLatestSessionMessages).mockReturnValue(persisted.promise)
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.activate') {
+        return {
+          info: {},
+          message_count: 2,
+          messages: [],
+          messages_omitted: true,
+          resumed: 'stored-A',
+          running: false,
+          session_id: 'rt-A',
+          session_key: 'stored-A'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    const viewSnapshots: ClientSessionState[] = []
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+
+    render(
+      <ResumeHarness
+        onReady={ready => (resume = ready)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
+        requestGateway={requestGateway}
+        runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
+        selectedStoredSessionId="stored-A"
+        sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    const resumePromise = resume!('stored-A', true)
+
+    await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+    expect(viewSnapshots.every(snapshot => JSON.stringify(snapshot.messages).includes('active prompt'))).toBe(true)
+
+    persisted.resolve({
+      messages: [
+        { content: 'active prompt', role: 'user', timestamp: 1 },
+        { content: 'active answer', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'stored-A'
+    })
+    await resumePromise
   })
 
   it('honours a warm cache entry whose stored id matches and refreshes its persisted transcript', async () => {
@@ -3256,6 +4295,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
       current: new Map([['rt-A', state]])
     }
 
+    setSessions([storedSession({ _lineage_root_id: 'root-A', id: 'stored-A', message_count: 4 })])
+
     const persisted = deferred<Awaited<ReturnType<typeof getLatestSessionMessages>>>()
 
     const compressedRuntimeMessages = [
@@ -3287,12 +4328,14 @@ describe('resumeSession warm-cache mapping integrity', () => {
     })
 
     let resumedState: ClientSessionState | undefined
+    const viewSnapshots: ClientSessionState[] = []
     let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
 
     render(
       <ResumeHarness
         onReady={ready => (resume = ready)}
         onStateUpdate={(_sessionId, next) => (resumedState = next)}
+        onViewSync={(_sessionId, next) => viewSnapshots.push(next)}
         requestGateway={requestGateway}
         runtimeIdByStoredSessionIdRef={runtimeIdByStoredSessionIdRef}
         sessionStateByRuntimeIdRef={sessionStateByRuntimeIdRef}
@@ -3303,6 +4346,8 @@ describe('resumeSession warm-cache mapping integrity', () => {
     const resumePromise = resume!('stored-A', true)
 
     await waitFor(() => expect(requestGateway).toHaveBeenCalledWith('session.activate', expect.anything()))
+    await waitFor(() => expect(viewSnapshots.length).toBeGreaterThanOrEqual(2))
+    expect(viewSnapshots.every(snapshot => snapshot.messages.length === 0)).toBe(true)
 
     const liveState = sessionStateByRuntimeIdRef.current.get('rt-A')!
 
@@ -3341,6 +4386,15 @@ describe('resumeSession warm-cache mapping integrity', () => {
     expect(renderedText).toContain('older prompt')
     expect(renderedText).toContain('partial A + delta B')
     expect(renderedText).toContain('racing prompt')
+    expect(resumedState?.transcriptProvenance).toEqual(
+      createPersistedDisplayTranscriptProvenance({
+        lineageRootId: 'root-A',
+        scope: undefined,
+        storedSessionId: 'stored-A'
+      })
+    )
+
+    expect(resumedState?.messages.filter(message => JSON.stringify(message).includes('current prompt'))).toHaveLength(1)
 
     const streamingAssistantRows = resumedState?.messages.filter(message => message.id.startsWith('assistant-stream-'))
 
