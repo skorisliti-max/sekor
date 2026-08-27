@@ -663,8 +663,6 @@ def _rpc_server_loop(
     Accept one client connection and dispatch tool-call requests until
     the client disconnects or the call limit is reached.
     """
-    from model_tools import handle_function_call
-
     conn = None
     try:
         server_sock.settimeout(0.05)
@@ -745,7 +743,7 @@ def _rpc_server_loop(
                 # their status prints don't leak into the CLI spinner.
                 try:
                     with thread_scoped_silence():
-                        result = handle_function_call(
+                        result = _dispatch_sandbox_tool_call(
                             tool_name, tool_args, task_id=task_id
                         )
                 except Exception as exc:
@@ -887,6 +885,24 @@ def _get_or_create_env(task_id: str):
         return env, env_type
 
 
+def _dispatch_sandbox_tool_call(
+    tool_name: str,
+    tool_args: dict,
+    *,
+    task_id: str,
+) -> str:
+    """Dispatch one sandbox RPC while preserving programmatic result contracts."""
+    from model_tools import handle_function_call
+
+    if tool_name == "read_file":
+        from tools.file_tools import programmatic_read_context
+
+        with programmatic_read_context():
+            return handle_function_call(tool_name, tool_args, task_id=task_id)
+
+    return handle_function_call(tool_name, tool_args, task_id=task_id)
+
+
 def _ship_file_to_remote(env, remote_path: str, content: str) -> None:
     """Write *content* to *remote_path* on the remote environment.
 
@@ -937,8 +953,6 @@ def _rpc_poll_loop(
     independent process, so these calls run safely concurrent with the
     script-execution thread.
     """
-    from model_tools import handle_function_call
-
     poll_interval = 0.1  # 100 ms
 
     quoted_rpc_dir = shlex.quote(rpc_dir)
@@ -1022,7 +1036,7 @@ def _rpc_poll_loop(
                     # Dispatch through the standard tool handler
                     try:
                         with thread_scoped_silence():
-                            tool_result = handle_function_call(
+                            tool_result = _dispatch_sandbox_tool_call(
                                 tool_name, tool_args, task_id=task_id
                             )
                     except Exception as exc:
