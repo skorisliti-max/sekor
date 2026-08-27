@@ -5,7 +5,7 @@
 // partial locales should use `defineLocale()` so missing desktop-only strings
 // fall back to English while new keys remain type-checked.
 
-export type Locale = 'en' | 'zh' | 'zh-hant' | 'ja' | 'ar'
+export type Locale = 'en' | 'zh' | 'zh-hant' | 'ja' | 'ar' | 'pt-br'
 
 export type ToolTitleKey =
   | 'browser_click'
@@ -588,6 +588,7 @@ export interface Translations {
       emptyTitle: string
       emptyDesc: string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       autosaveFailed: string
       imported: string
       invalidJson: string
@@ -795,6 +796,7 @@ export interface Translations {
       signedOutTitle: string
       signedOutMessage: string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       signInFailed: string
       signOutFailed: string
       testFailed: string
@@ -836,6 +838,7 @@ export interface Translations {
     keys: {
       loading: string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       empty: string
     }
     search: {
@@ -849,6 +852,7 @@ export interface Translations {
     mcp: {
       loading: string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       nameRequiredTitle: string
       nameRequiredMessage: string
       objectRequired: string
@@ -1005,6 +1009,7 @@ export interface Translations {
       clear: string
       notSet: string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       unarchiveFailed: string
       deleteFailed: string
       updateDirFailed: string
@@ -1026,6 +1031,7 @@ export interface Translations {
       selectedMessage: (provider: string) => string
       failedSelect: (provider: string) => string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       noProviderOptions: string
       noProviders: string
       ready: string
@@ -1076,6 +1082,7 @@ export interface Translations {
         sectionTitle: string
         loading: string
         failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
         ready: string
         needsSetup: string
         unavailable: string
@@ -1656,6 +1663,7 @@ export interface Translations {
     setupCopied: string
     soulSaved: string
     failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
     failedDelete: string
     failedCopy: string
     failedLoadSoul: string
@@ -1723,6 +1731,7 @@ export interface Translations {
     created: string
     updated: string
     failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
     failedUpdate: string
     failedTrigger: string
     failedDelete: string
@@ -1765,6 +1774,7 @@ export interface Translations {
       scheduled: string
       loading: string
       failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
       emptyTitle: string
       emptyDesc: string
     }
@@ -1782,6 +1792,7 @@ export interface Translations {
     noArtifactsTitle: string
     noArtifactsDesc: string
     failedLoad: string
+      catalog?: Record<string, { title: string; description: string }>
     openFailed: string
     itemsImage: string
     itemsLink: string
