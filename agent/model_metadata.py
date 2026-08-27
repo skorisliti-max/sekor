@@ -975,6 +975,16 @@ def is_local_endpoint(base_url: str) -> bool:
     return False
 
 
+def _local_probe_transport(base_url: str):
+    """Route local metadata probes directly while retaining environment CAs."""
+    if not is_local_endpoint(base_url):
+        return None
+
+    import httpx
+
+    return httpx.HTTPTransport()
+
+
 def _localhost_to_ipv4(url: str) -> str:
     """Rewrite a ``localhost`` HOST to ``127.0.0.1`` in a probe URL.
 
@@ -1066,7 +1076,11 @@ def detect_local_server_type(base_url: str, api_key: str = "") -> Optional[str]:
 
     result: Optional[str] = None
     try:
-        with httpx.Client(timeout=2.0, headers=headers) as client:
+        with httpx.Client(
+            timeout=2.0,
+            headers=headers,
+            transport=_local_probe_transport(server_url),
+        ) as client:
             # LM Studio exposes /api/v1/models — check first (most specific)
             try:
                 r = client.get(f"{lmstudio_url}/api/v1/models")
@@ -1992,7 +2006,11 @@ def query_ollama_num_ctx(model: str, base_url: str, api_key: str = "") -> Option
     headers = _auth_headers(api_key)
 
     try:
-        with httpx.Client(timeout=3.0, headers=headers) as client:
+        with httpx.Client(
+            timeout=3.0,
+            headers=headers,
+            transport=_local_probe_transport(server_url),
+        ) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
             if resp.status_code != 200:
                 return None
@@ -2050,7 +2068,11 @@ def query_ollama_supports_vision(model: str, base_url: str, api_key: str = "") -
     headers = _auth_headers(api_key)
 
     try:
-        with httpx.Client(timeout=3.0, headers=headers) as client:
+        with httpx.Client(
+            timeout=3.0,
+            headers=headers,
+            transport=_local_probe_transport(server_url),
+        ) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": bare_model})
             if resp.status_code != 200:
                 return None
@@ -2130,7 +2152,11 @@ def _query_ollama_api_show_uncached(model: str, base_url: str, api_key: str = ""
     headers = _auth_headers(api_key)
 
     try:
-        with httpx.Client(timeout=5.0, headers=headers) as client:
+        with httpx.Client(
+            timeout=5.0,
+            headers=headers,
+            transport=_local_probe_transport(server_url),
+        ) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": model})
             if resp.status_code != 200:
                 return None
@@ -2315,7 +2341,11 @@ def _query_local_context_length_uncached(model: str, base_url: str, api_key: str
         server_type = None
 
     try:
-        with httpx.Client(timeout=3.0, headers=headers) as client:
+        with httpx.Client(
+            timeout=3.0,
+            headers=headers,
+            transport=_local_probe_transport(server_url),
+        ) as client:
             # Ollama: /api/show returns model details with context info
             if server_type == "ollama":
                 resp = client.post(f"{server_url}/api/show", json={"name": model})
