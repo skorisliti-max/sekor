@@ -5,6 +5,7 @@ import { useCallback } from 'react'
 import type { HermesGateway } from '@/hermes'
 import { sessionTitle } from '@/lib/chat-runtime'
 import {
+  canonicalDesktopSlashCommand,
   type CommandsCatalogLike,
   desktopSkinSlashCompletions,
   desktopSlashDescription,
@@ -195,7 +196,42 @@ export function useSlashCompletions(options: {
         const isArgCompletion = replaceFrom > 1
         const prefix = isArgCompletion ? text.slice(0, replaceFrom) : ''
 
-        const decorated = (result.items ?? [])
+        const completionItems = isArgCompletion
+          ? (result.items ?? [])
+          : [
+              ...(() => {
+                const canonicalItems = new Map<string, CompletionEntry>()
+                const normalizedQuery = text.toLowerCase()
+
+                for (const item of result.items ?? []) {
+                  const command = commandText(item.text)
+                  const canonical = canonicalDesktopSlashCommand(command)
+
+                  const matchedAlias =
+                    !canonical.startsWith(normalizedQuery) &&
+                    command !== canonical &&
+                    command.toLowerCase().startsWith(normalizedQuery)
+                      ? command
+                      : null
+
+                  const canonicalItem = {
+                    ...item,
+                    text: canonical,
+                    display: matchedAlias ? `${canonical} (${matchedAlias.trim().slice(1)})` : canonical
+                  }
+
+                  // Prefer the alias-labelled row when an alias — rather than
+                  // the canonical token — is what matched the typed query.
+                  if (!canonicalItems.has(canonical) || matchedAlias) {
+                    canonicalItems.set(canonical, canonicalItem)
+                  }
+                }
+
+                return canonicalItems.values()
+              })()
+            ]
+
+        const decorated = completionItems
           .map(item => {
             if (!isArgCompletion) {
               return item
