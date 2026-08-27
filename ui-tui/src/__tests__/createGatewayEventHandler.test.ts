@@ -1285,7 +1285,7 @@ describe('createGatewayEventHandler', () => {
     expect(getTurnState().subagents.find(s => s.id === 'sa-weird')?.status).toBe('completed')
   })
 
-  it('preserves logical delegation outcome on subagent.complete', () => {
+  it('preserves logical delegation outcome and schema evidence on subagent.complete', () => {
     const appended: Msg[] = []
     const onEvent = createGatewayEventHandler(buildCtx(appended))
 
@@ -1296,7 +1296,12 @@ describe('createGatewayEventHandler', () => {
     onEvent({
       payload: {
         goal: 'verify me',
-        outcome: 'unverified',
+        error: 'Final answer does not satisfy the declared output_schema.',
+        error_authoritative: true,
+        outcome: 'failed',
+        schema_errors: ["'city' is a required property"],
+        schema_retries: 1,
+        schema_valid: false,
         status: 'completed',
         subagent_id: 'sa-unverified',
         task_index: 3
@@ -1304,7 +1309,14 @@ describe('createGatewayEventHandler', () => {
       type: 'subagent.complete'
     } as any)
 
-    expect(getTurnState().subagents.find(s => s.id === 'sa-unverified')?.outcome).toBe('unverified')
+    expect(getTurnState().subagents.find(s => s.id === 'sa-unverified')).toMatchObject({
+      errorAuthoritative: true,
+      outcome: 'failed',
+      schemaErrors: ["'city' is a required property"],
+      schemaRetries: 1,
+      schemaValid: false,
+      status: 'completed'
+    })
   })
 
   it('nudges toward /agents on the first spawn_requested of a turn', () => {

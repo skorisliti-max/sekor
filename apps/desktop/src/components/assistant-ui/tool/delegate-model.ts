@@ -13,6 +13,8 @@ export interface DelegateRow {
   /** Latest relayed activity, oldest → newest. The card tickers the tail. */
   activity: string[]
   durationSeconds?: number
+  error?: string
+  errorAuthoritative?: boolean
   goal: string
   id: string
   model?: string
@@ -21,6 +23,9 @@ export interface DelegateRow {
    * Absent on envelopes that predate the field — and absence is not success.
    */
   outcome?: SubagentOutcome
+  schemaErrors?: string[]
+  schemaRetries?: number
+  schemaValid?: boolean
   /** The child's own session id, when it reported one — opens its window. */
   sessionId?: string
   status: DelegateRowStatus
@@ -145,10 +150,19 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
     return {
       activity: summary ? [summary] : [],
       durationSeconds: entry ? (numberValue(entry.duration_seconds) ?? undefined) : undefined,
+      error: entry ? field(entry, 'error') || undefined : undefined,
+      errorAuthoritative:
+        entry && typeof entry.error_authoritative === 'boolean' ? entry.error_authoritative : undefined,
       goal,
       id: `${toolCallId}:${index}`,
       model: entry ? field(entry, 'model') || undefined : undefined,
       outcome: entry ? settledOutcome(entry) : undefined,
+      schemaErrors:
+        entry && Array.isArray(entry.schema_errors)
+          ? entry.schema_errors.filter((error): error is string => typeof error === 'string')
+          : undefined,
+      schemaRetries: entry ? (numberValue(entry.schema_retries) ?? undefined) : undefined,
+      schemaValid: entry && typeof entry.schema_valid === 'boolean' ? entry.schema_valid : undefined,
       status: entry ? settledRowStatus(field(entry, 'status')) : idle
     }
   })
@@ -158,6 +172,8 @@ function fromSubagent(live: SubagentProgress, row: DelegateRow): DelegateRow {
   return {
     activity: live.stream.map(entry => entry.text).filter(Boolean),
     durationSeconds: live.durationSeconds,
+    error: live.error ?? row.error,
+    errorAuthoritative: live.errorAuthoritative ?? row.errorAuthoritative,
     goal: live.goal || row.goal,
     id: live.id || row.id,
     model: live.model,
@@ -166,6 +182,9 @@ function fromSubagent(live: SubagentProgress, row: DelegateRow): DelegateRow {
     // `failed` the result envelope already proved would repaint a known
     // non-success row as merely unverified — the false green, one layer up.
     outcome: live.outcome ?? row.outcome,
+    schemaErrors: live.schemaErrors ?? row.schemaErrors,
+    schemaRetries: live.schemaRetries ?? row.schemaRetries,
+    schemaValid: live.schemaValid ?? row.schemaValid,
     sessionId: live.sessionId,
     status: live.status
   }

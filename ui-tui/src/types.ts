@@ -26,6 +26,8 @@ export interface SubagentProgress {
   costUsd?: number
   depth: number
   durationSeconds?: number
+  error?: string
+  errorAuthoritative?: boolean
   filesRead?: string[]
   filesWritten?: string[]
   goal: string
@@ -40,6 +42,9 @@ export interface SubagentProgress {
   outputTokens?: number
   parentId: null | string
   reasoningTokens?: number
+  schemaErrors?: string[]
+  schemaRetries?: number
+  schemaValid?: boolean
   startedAt?: number
   status: SubagentStatus
   summary?: string

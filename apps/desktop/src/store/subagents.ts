@@ -22,6 +22,11 @@ export interface SubagentProgress {
   sessionId?: string
   model?: string
   outcome?: SubagentOutcome
+  schemaValid?: boolean
+  schemaErrors?: string[]
+  schemaRetries?: number
+  error?: string
+  errorAuthoritative?: boolean
   status: SubagentStatus
   taskCount: number
   taskIndex: number
@@ -205,6 +210,12 @@ function toProgress(payload: SubagentPayload, prev: SubagentProgress | undefined
     sessionId: str(payload.child_session_id) || prev?.sessionId,
     model: str(payload.model) || prev?.model,
     outcome: asOutcome(payload.outcome) ?? prev?.outcome,
+    schemaValid: typeof payload.schema_valid === 'boolean' ? payload.schema_valid : prev?.schemaValid,
+    schemaErrors: Array.isArray(payload.schema_errors) ? strList(payload.schema_errors) : prev?.schemaErrors,
+    schemaRetries: num(payload.schema_retries) ?? prev?.schemaRetries,
+    error: str(payload.error) || prev?.error,
+    errorAuthoritative:
+      typeof payload.error_authoritative === 'boolean' ? payload.error_authoritative : prev?.errorAuthoritative,
     status,
     taskCount: num(payload.task_count) ?? prev?.taskCount ?? 1,
     taskIndex: num(payload.task_index) ?? prev?.taskIndex ?? 0,

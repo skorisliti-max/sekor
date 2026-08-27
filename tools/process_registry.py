@@ -3024,6 +3024,12 @@ def _delegation_evidence_fields(r: dict) -> list[str]:
         fields.append(f"interrupted={str(bool(r['interrupted'])).lower()}")
     if r.get("tool_error_count") is not None:
         fields.append(f"tool_errors={r['tool_error_count']}")
+    if r.get("schema_valid") is False:
+        fields.append("schema_valid=false")
+        schema_errors = r.get("schema_errors")
+        if isinstance(schema_errors, list) and schema_errors:
+            first_error = str(schema_errors[0]).replace("\n", " ")[:120]
+            fields.append(f"schema_error={first_error}")
     return fields
 
 

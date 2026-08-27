@@ -14,6 +14,7 @@ ONLY, zero code/prompt text copied (proprietary).
 
 import json
 import threading
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 from tools.delegate_tool import (
@@ -151,7 +152,7 @@ class TestToolSchemaSurface:
 class _StubChild:
     """Minimal child agent double (mirrors test_delegate_kanban_isolation)."""
 
-    tool_progress_callback = None
+    tool_progress_callback: Callable[..., None] | None = None
     _delegate_saved_tool_names: list = []
     _credential_pool = None
     _subagent_id = None  # skip registry
@@ -203,8 +204,10 @@ class TestRunSingleChildSchemaValidation:
         child._delegate_output_schema = ADDRESS_SCHEMA
         entry = _run(child)
         assert entry["status"] == "completed"
+        assert entry["outcome"] == "unverified"
         assert entry["schema_valid"] is True
         assert "schema_errors" not in entry
+        assert "error" not in entry
         assert len(child.calls) == 1
 
     def test_invalid_then_retry_then_valid(self):
@@ -221,11 +224,28 @@ class TestRunSingleChildSchemaValidation:
 
     def test_invalid_twice_surfaces_errors_and_stops(self):
         child = _StubChild(["nope", "still nope"])
+        events = []
+        child.tool_progress_callback = lambda event_type, **kwargs: events.append(
+            (event_type, kwargs)
+        )
         child._delegate_output_schema = ADDRESS_SCHEMA
         entry = _run(child)
+        # The child loop completed, but the parent-side contract verdict is an
+        # authoritative logical failure. Keep both facts in the envelope.
+        assert entry["status"] == "completed"
+        assert entry["outcome"] == "failed"
         assert entry["schema_valid"] is False
         assert entry["schema_errors"]
         assert entry["schema_retries"] == 1
+        assert entry["error_authoritative"] is True
+        assert "output_schema" in entry["error"]
+        complete = next(kwargs for event, kwargs in events if event == "subagent.complete")
+        assert complete["outcome"] == "failed"
+        assert complete["status"] == "completed"
+        assert complete["schema_valid"] is False
+        assert complete["schema_errors"] == entry["schema_errors"]
+        assert complete["schema_retries"] == 1
+        assert complete["error_authoritative"] is True
         # exactly ONE retry — bounded
         assert len(child.calls) == 2
 
@@ -242,8 +262,33 @@ class TestRunSingleChildSchemaValidation:
 
         child.run_conversation = flaky
         entry = _run(child)
+        assert entry["status"] == "completed"
+        assert entry["outcome"] == "failed"
         assert entry["schema_valid"] is False
         assert entry["schema_errors"]
+
+    def test_runtime_failure_reason_survives_concurrent_schema_failure(self):
+        child = _StubChild([])
+        child._delegate_output_schema = ADDRESS_SCHEMA
+
+        def failed_run(user_message, task_id=None, **kw):
+            child.calls.append(user_message)
+            return {
+                "api_calls": 1,
+                "completed": False,
+                "error": "provider transport failed",
+                "failed": True,
+                "final_response": "still not json",
+                "messages": [],
+            }
+
+        child.run_conversation = failed_run
+        entry = _run(child)
+
+        assert entry["outcome"] == "failed"
+        assert entry["schema_valid"] is False
+        assert entry["error"] == "provider transport failed"
+        assert entry["error_authoritative"] is True
 
     def test_no_schema_keeps_legacy_result_shape(self):
         """Schema-less calls must not gain new keys (wire-shape pinning)."""

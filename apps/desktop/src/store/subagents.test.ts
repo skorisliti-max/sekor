@@ -116,6 +116,39 @@ describe('subagent store', () => {
     expect(failedSubagentCount(listFor('s1'))).toBe(1)
   })
 
+  it('preserves authoritative schema failure evidence on completed lifecycle', () => {
+    const schemaErrors = ["'city' is a required property"]
+    upsertSubagent('s1', { goal: 'structured child', status: 'running', subagent_id: 'a1', task_index: 0 })
+    upsertSubagent(
+      's1',
+      {
+        error: 'Final answer does not satisfy the declared output_schema.',
+        error_authoritative: true,
+        outcome: 'failed',
+        schema_errors: schemaErrors,
+        schema_retries: 1,
+        schema_valid: false,
+        status: 'completed',
+        subagent_id: 'a1',
+        summary: '{}',
+        task_index: 0
+      },
+      false,
+      'subagent.complete'
+    )
+
+    const item = listFor('s1')[0]
+    expect(item).toMatchObject({
+      errorAuthoritative: true,
+      outcome: 'failed',
+      schemaErrors,
+      schemaRetries: 1,
+      schemaValid: false,
+      status: 'completed'
+    })
+    expect(failedSubagentCount(listFor('s1'))).toBe(1)
+  })
+
   it('keeps interrupted partial outcomes terminal without counting them as failed', () => {
     upsertSubagent('s1', { goal: 'partial child', status: 'running', subagent_id: 'a1', task_index: 0 })
     upsertSubagent(

@@ -83,7 +83,16 @@ describe('delegateRowsFromCall', () => {
         results: [
           { status: 'completed', outcome: 'unverified', summary: 'here is what I found' },
           { status: 'completed', outcome: 'partial', summary: 'got halfway' },
-          { status: 'completed', outcome: 'failed', summary: '' },
+          {
+            error: 'Final answer does not satisfy the declared output_schema.',
+            error_authoritative: true,
+            outcome: 'failed',
+            schema_errors: ["'city' is a required property"],
+            schema_retries: 1,
+            schema_valid: false,
+            status: 'completed',
+            summary: '{}'
+          },
           { status: 'timeout', summary: 'ran out of time' }
         ]
       }
@@ -93,6 +102,12 @@ describe('delegateRowsFromCall', () => {
     // still maps backend timeout/error words to terminal failure.
     expect(rows.map(r => r.status)).toEqual(['completed', 'completed', 'completed', 'failed'])
     expect(rows.map(r => r.outcome)).toEqual(['unverified', 'partial', 'failed', undefined])
+    expect(rows[2]).toMatchObject({
+      errorAuthoritative: true,
+      schemaErrors: ["'city' is a required property"],
+      schemaRetries: 1,
+      schemaValid: false
+    })
   })
 
   it('drops an outcome word it does not recognize rather than trusting it', () => {
@@ -210,7 +225,7 @@ describe('mergeDelegateRows', () => {
     expect(delegateRowTone(merged[0]!)).toBe('partial')
   })
 
-  it('lets live state that does carry an outcome win over the parsed one', () => {
+  it('lets live state that carries outcome and schema evidence win over the parsed one', () => {
     const rows = delegateRowsFromCall(
       { tasks: [{ goal: 'A' }] },
       { results: [{ status: 'completed', outcome: 'unverified', summary: 'looked fine' }] },
@@ -219,11 +234,28 @@ describe('mergeDelegateRows', () => {
 
     const merged = mergeDelegateRows(
       rows,
-      [subagent({ id: 'delegate-tool:call-5:0', goal: 'A', outcome: 'failed', status: 'completed' })],
+      [
+        subagent({
+          errorAuthoritative: true,
+          id: 'delegate-tool:call-5:0',
+          goal: 'A',
+          outcome: 'failed',
+          schemaErrors: ["'city' is a required property"],
+          schemaRetries: 1,
+          schemaValid: false,
+          status: 'completed'
+        })
+      ],
       'call-5'
     )
 
     expect(merged[0]!.outcome).toBe('failed')
+    expect(merged[0]).toMatchObject({
+      errorAuthoritative: true,
+      schemaErrors: ["'city' is a required property"],
+      schemaRetries: 1,
+      schemaValid: false
+    })
     expect(delegateRowTone(merged[0]!)).toBe('failed')
   })
 

@@ -255,6 +255,47 @@ def test_single_async_runner_crash_emits_failed_logical_envelope():
     assert evt["tool_error_count"] == 0
 
 
+def test_async_schema_failure_preserves_authoritative_evidence():
+    schema_errors = ["'city' is a required property"]
+
+    def runner():
+        return {
+            "status": "completed",
+            "outcome": "failed",
+            "summary": "{}",
+            "error": "Final answer does not satisfy the declared output_schema.",
+            "error_authoritative": True,
+            "schema_valid": False,
+            "schema_errors": schema_errors,
+            "schema_retries": 1,
+        }
+
+    ad.dispatch_async_delegation(
+        goal="structured answer",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="test-model",
+        session_key="",
+        runner=runner,
+        max_async_children=3,
+    )
+
+    evt = _drain_one()
+    assert evt is not None
+    assert evt["status"] == "completed"
+    assert evt["outcome"] == "failed"
+    assert evt["schema_valid"] is False
+    assert evt["schema_errors"] == schema_errors
+    assert evt["schema_retries"] == 1
+    assert evt["error_authoritative"] is True
+    text = format_process_notification(evt)
+    assert text is not None
+    assert "Outcome: failed" in text
+    assert "schema_valid=false" in text
+    assert "schema_error='city' is a required property" in text
+
+
 def test_rich_reinjection_block_is_self_contained():
     def runner():
         return {"status": "completed", "summary": "The answer is 42.",

@@ -3063,6 +3063,7 @@ def _run_single_child(
             or is_fatal_delegation_exit_reason(turn_exit_reason)
         )
         runtime_partial = partial or is_partial_delegation_exit_reason(turn_exit_reason)
+        schema_failed = isinstance(_output_schema, dict) and _schema_valid is False
 
         # The child emits the literal "(empty)" sentinel (see run_agent.py) when
         # it gives up after repeated empty-LLM-response retries — typically a
@@ -3102,6 +3103,10 @@ def _run_single_child(
         # deciding — a blank summary must classify as failed, not unverified.
         _usable_summary = bool(summary.strip()) and not _empty_sentinel
         if runtime_failed:
+            outcome = "failed"
+        elif schema_failed:
+            # Lifecycle completed, but the parent-side validator has
+            # authoritative negative evidence after the bounded retry.
             outcome = "failed"
         elif runtime_unknown:
             outcome = "unknown"
@@ -3242,6 +3247,18 @@ def _run_single_child(
                 or "Subagent did not produce a response."
             )
 
+        if schema_failed:
+            # Preserve a more specific runtime failure when both authorities
+            # reject the child. Schema fields below still carry contract proof.
+            if not runtime_failed:
+                entry["error"] = (
+                    "Final answer does not satisfy the declared output_schema "
+                    "after the bounded retry."
+                    if _schema_retries
+                    else "Final answer does not satisfy the declared output_schema."
+                )
+            entry["error_authoritative"] = True
+
         # T1-24: schema-validation outcome — emitted ONLY when a schema was
         # requested, so legacy (schema-less) payloads keep their exact shape.
         if isinstance(_output_schema, dict):
@@ -3352,6 +3369,15 @@ def _run_single_child(
             "files_written": _files_written,
             "output_tail": _output_tail,
         }
+        if isinstance(_output_schema, dict):
+            complete_kwargs["schema_valid"] = bool(_schema_valid)
+            if _schema_retries:
+                complete_kwargs["schema_retries"] = _schema_retries
+            if not _schema_valid and _schema_errors:
+                complete_kwargs["schema_errors"] = list(_schema_errors)
+            if schema_failed:
+                complete_kwargs["error"] = entry["error"]
+                complete_kwargs["error_authoritative"] = True
         if _cost_usd is not None:
             try:
                 complete_kwargs["cost_usd"] = float(_cost_usd)

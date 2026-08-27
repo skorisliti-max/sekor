@@ -1009,6 +1009,16 @@ def _push_completion_event(
         "interrupted": bool(result.get("interrupted", False)),
         "tool_error_count": result.get("tool_error_count", 0),
     }
+    # Parent-side output-contract evidence is authoritative and must survive
+    # background delivery instead of being reduced to a generic completion.
+    for _k in (
+        "schema_valid",
+        "schema_errors",
+        "schema_retries",
+        "error_authoritative",
+    ):
+        if _k in result:
+            evt[_k] = result[_k]
     # Routing origin captured at dispatch (see _capture_routing_origin):
     # additive, lets the gateway reconstruct a full SessionSource (incl.
     # scope_id for relay tenant egress) when its own caches are cold.

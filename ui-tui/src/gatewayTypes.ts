@@ -538,6 +538,8 @@ export interface SubagentEventPayload {
   cost_usd?: number
   depth?: number
   duration_seconds?: number
+  error?: string
+  error_authoritative?: boolean
   exit_reason?: string
   files_read?: string[]
   files_written?: string[]
@@ -551,6 +553,9 @@ export interface SubagentEventPayload {
   output_tokens?: number
   parent_id?: null | string
   reasoning_tokens?: number
+  schema_errors?: string[]
+  schema_retries?: number
+  schema_valid?: boolean
   status?: SubagentStatus
   subagent_id?: string
   summary?: string
