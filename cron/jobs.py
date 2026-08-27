@@ -9,6 +9,7 @@ import contextlib
 import copy
 from contextvars import ContextVar
 from dataclasses import dataclass
+from difflib import get_close_matches
 import json
 import logging
 import shutil
@@ -1885,6 +1886,159 @@ def _normalized_inference_axes(job: Dict[str, Any]) -> Tuple[Optional[str], Opti
     )
 
 
+def _validate_provider_model_pair(
+    provider: Optional[str],
+    model: Optional[str],
+    base_url: Optional[str],
+    no_agent: bool,
+) -> None:
+    """Validate that a pinned provider+model pair is actually reachable.
+
+    Guards cron creation against the class of bug where a job is pinned to
+    e.g. ``--provider opencode-go --model ox-alpha-free`` but the model is
+    only served on ``opencode-free`` (keyless) — the job would then fail
+    every tick with ``provider authentication error`` and spam the drift
+    alert.  The check is intentionally lenient:
+
+    * Only fires when BOTH provider and model are pinned (single-axis pins
+      follow global config, so there is nothing to validate).
+    * Custom ``base_url`` providers are skipped entirely.
+    * ``no_agent`` jobs have no inference, so they are skipped.
+    * An empty, missing, or **stale** (beyond the SWR window)
+      ``provider_models_cache.json`` entry is treated as “don’t know —
+      don’t block” (warning, not hard reject) so a model removed weeks ago
+      doesn't permanently block job creation.
+    * Provider-specific quirks (aliases, free-tier markers) live in
+      ``hermes_cli.models`` so cron validation stays generic.
+    * When the model is not in the requested provider, the error suggests
+      the correct provider(s) and close name matches (difflib), so the
+      caller can fix the command on the spot.
+    """
+    if bool(no_agent):
+        return
+    if base_url and str(base_url).strip():
+        return
+    normalized_provider = _normalize_job_optional_text(provider)
+    normalized_model = _normalize_job_optional_text(model)
+    if not normalized_provider or not normalized_model:
+        return
+    try:
+        from hermes_cli.models import (
+            _load_provider_models_cache,
+            normalize_provider,
+            cron_free_tier_alternate_hint,
+            is_provider_cache_entry_stale,
+            resolve_cron_model_alias,
+        )
+
+        cache = _load_provider_models_cache()
+        if not cache:
+            return
+        provider_key = normalize_provider(normalized_provider)
+        if provider_key not in cache:
+            known = sorted(cache.keys())
+            close = get_close_matches(provider_key, known, n=3, cutoff=0.6)
+            msg = f"Unknown provider '{normalized_provider}'."
+            if close:
+                msg += f" Did you mean: {', '.join(close)}?"
+            sample = ", ".join(known[:8])
+            if len(known) > 8:
+                sample += ", ..."
+            msg += f" Known providers: {sample}."
+            raise ValueError(msg)
+
+        entry = cache.get(provider_key, {})
+        # Stale entry (beyond SWR window) is treated as "don't know" — log
+        # a warning and don't block, so a weeks-old removal doesn't
+        # permanently prevent job creation until the next live refresh.
+        if is_provider_cache_entry_stale(entry):
+            logger.debug(
+                "Provider-model validation skipped: cache entry for '%s' is stale (at=%s)",
+                provider_key,
+                entry.get("at") if isinstance(entry, dict) else None,
+            )
+            return
+        models = entry.get("models", []) if isinstance(entry, dict) else []
+        if not models:
+            return
+
+        def _strip_vendor(m: str) -> str:
+            s = str(m or "").strip().lower()
+            return s.split("/")[-1] if "/" in s else s
+
+        model_lower = normalized_model.lower()
+        models_lower = [str(m or "").lower() for m in models]
+        models_stripped = [_strip_vendor(m) for m in models]
+        _aliased_model = resolve_cron_model_alias(model_lower)
+        _aliased_stripped = _strip_vendor(_aliased_model)
+
+        if (
+            model_lower in models_lower
+            or _aliased_model in models_lower
+            or _strip_vendor(model_lower) in models_stripped
+            or _aliased_stripped in models_stripped
+        ):
+            hint = cron_free_tier_alternate_hint(normalized_provider, normalized_model, cache)
+            if hint:
+                raise ValueError(hint)
+            return
+
+        # Not in this provider — search which providers DO serve it
+        candidates: list[str] = []
+        for p, ent in cache.items():
+            if not isinstance(ent, dict):
+                continue
+            plist = ent.get("models", [])
+            plist_lower = [str(m or "").lower() for m in plist]
+            plist_stripped = [_strip_vendor(m) for m in plist]
+            # Also consider alias for candidate search
+            if (
+                model_lower in plist_lower
+                or _aliased_model in plist_lower
+                or _strip_vendor(model_lower) in plist_stripped
+                or _aliased_stripped in plist_stripped
+            ):
+                candidates.append(p)
+
+        close = get_close_matches(normalized_model, models, n=3, cutoff=0.6)
+        if not close:
+            # Try on stripped forms (handles vendor-prefixed cache entries).
+            # Build a reverse map that preserves the first original for each
+            # stripped name so duplicate stripped forms don't always map to the
+            # same first entry via .index().
+            _stripped_to_original: dict[str, str] = {}
+            for orig, stripped in zip(models, models_stripped):
+                _stripped_to_original.setdefault(stripped, orig)
+            close_stripped = get_close_matches(_strip_vendor(normalized_model), models_stripped, n=3, cutoff=0.6)
+            close = [_stripped_to_original[c] for c in close_stripped if c in _stripped_to_original]
+
+        parts = [f"Model '{normalized_model}' is not available on provider '{normalized_provider}'."]
+        if candidates:
+            candidates_sorted = sorted(set(candidates))
+            parts.append(f"Available on: {', '.join(candidates_sorted)}.")
+            parts.append(f"Try: --provider {candidates_sorted[0]} --model {normalized_model}")
+            # Provider-specific keyless-vs-API-key hint lives in models.py
+            # so cron/jobs.py stays generic.
+            try:
+                from hermes_cli.models import cron_candidate_hint
+
+                _hint = cron_candidate_hint(provider_key, candidates_sorted)
+                if _hint:
+                    parts.append(_hint)
+            except Exception:
+                pass
+        else:
+            parts.append(f"Provider '{normalized_provider}' serves {len(models)} models; none match '{normalized_model}'.")
+        if close:
+            parts.append(f"Similar models on '{normalized_provider}': {', '.join(close)}.")
+        raise ValueError(" ".join(parts))
+    except ValueError:
+        raise
+    except Exception:
+        logger.debug("Provider-model validation skipped due to cache error", exc_info=True)
+        return
+
+
 def _validate_job_mode_invariants(
     monitor_script: Optional[str],
     monitor_url: Optional[str],
@@ -2049,6 +2203,12 @@ def create_job(
         normalized_monitor_url,
         normalized_no_agent,
         normalized_script,
+    )
+    _validate_provider_model_pair(
+        normalized_provider,
+        normalized_model,
+        normalized_base_url,
+        normalized_no_agent,
     )
 
     # Normalize context_from: accept str or list of str, store as list or None
@@ -2345,6 +2505,12 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     updated["next_run_at"] = updated_next_run
 
             if inference_fields_changed:
+                _validate_provider_model_pair(
+                    updated.get("provider"),
+                    updated.get("model"),
+                    updated.get("base_url"),
+                    bool(updated.get("no_agent")),
+                )
                 provider_snapshot, model_snapshot = _compute_provider_model_snapshots(
                     provider=updated.get("provider"),
                     model=updated.get("model"),
