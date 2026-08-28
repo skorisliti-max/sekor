@@ -6597,6 +6597,21 @@ function groupChatMemberBots(group, roster, metaByName) {
   return [...local, ...remote]
 }
 
+/** Source-qualified keys for members whose group turn is currently running.
+ *  The room's runtime `turn` is the same identity the thread uses for its
+ *  "is thinking" line, so the roster and room cannot drift apart. */
+function activeGroupMemberKeys(rooms, roster, metaByName) {
+  return Object.entries(rooms || {}).flatMap(([group, room]) => {
+    if (!room?.running || !room.turn) {
+      return []
+    }
+
+    const member = groupChatMemberBots(group, roster, metaByName).find(bot => bot.name === room.turn)
+
+    return member ? [botRosterKey(member)] : []
+  })
+}
+
 /** A stored member descriptor, resolved against the live roster when its
  *  `name` is not a real slug (#92794). Exact key matches pass through
  *  untouched; only a descriptor whose key matches NO roster row is re-tried
@@ -8870,16 +8885,20 @@ function workerActiveAt(bot, now = Date.now()) {
 
 /** Bots that are working right now: the profile the gateway is running a
  *  turn for (busy), any bot whose last message landed inside the liveness
- *  window, plus any bot with a live kanban/tool worker. Pure — output
+ *  window, any live kanban/tool worker, plus members on a group turn. Pure — output
  *  follows the input roster's order, so presence never reorders or hides
  *  the normal list. */
-function activeBots(roster, activeProfile, gatewayState, now = Date.now()) {
+function activeBots(roster, activeProfile, gatewayState, now = Date.now(), groupKeys = []) {
+  const activeGroups = new Set(groupKeys)
+
   return (roster || []).filter(bot => {
     const busyTurn = !bot.remoteSource && bot.name === activeProfile && gatewayState === 'busy'
     const last = botActivitySession(bot)?.last_active || 0
     const inWindow = Boolean(last && now / 1000 - last < ACTIVE_WINDOW_S)
+    const key = `${bot?.connectionId || 'legacy'}::${bot?.name || 'default'}`
+    const groupTurn = activeGroups.has(key)
 
-    return busyTurn || inWindow || workerActiveAt(bot, now)
+    return busyTurn || inWindow || workerActiveAt(bot, now) || groupTurn
   })
 }
 
@@ -12201,12 +12220,11 @@ function RoutinesPane() {
 // ── roster pane ──────────────────────────────────────────────────────────────
 
 /** "Active now" presence strip above the roster: chips for every bot that is
- *  working right now (the gateway-busy selected profile + bots whose last
- *  message landed inside the liveness window). Reuses the row avatar; each
- *  chip opens that bot's canonical Bot Chat. Omitted entirely when nothing
- *  is active, and never reorders the roster below it. */
-function ActiveNowStrip({ roster, activeProfile, gatewayState, metaByName, onOpen }) {
-  const active = activeBots(roster, activeProfile, gatewayState)
+ *  working right now, including a member on an in-flight group turn. Reuses
+ *  the same active key set as the rows and filters, so the three surfaces
+ *  cannot disagree about presence. */
+function ActiveNowStrip({ roster, activeRosterKeys, metaByName, onOpen }) {
+  const active = (roster || []).filter(bot => activeRosterKeys.has(botRosterKey(bot)))
 
   if (!active.length) {
     return null
@@ -14894,7 +14912,10 @@ function BotsPane() {
   // and the persisted connection registry hydrate. Keep that transition in a
   // neutral loading state instead of flashing the first-run "No bots" copy.
   const initialRosterLoading = !data && !error && roster.length === 0
-  const activeRosterKeys = new Set(activeBots(roster, activeProfile, gatewayState).map(botRosterKey))
+  const groupActiveKeys = activeGroupMemberKeys(groupRooms, roster, allMeta)
+  const activeRosterKeys = new Set(
+    activeBots(roster, activeProfile, gatewayState, Date.now(), groupActiveKeys).map(botRosterKey)
+  )
   const gatewayOptions = rosterGatewayOptions(sourceSnapshot, roster)
   const selectedGateway = gatewayOptions.find(option => option.connectionId === gatewayFilter)
   const gatewayFilterExists = gatewayFilter === 'all' || Boolean(selectedGateway)
@@ -15235,8 +15256,7 @@ function BotsPane() {
       }),
       jsx(ActiveNowStrip, {
         roster: visibleRoster,
-        activeProfile,
-        gatewayState,
+        activeRosterKeys,
         metaByName: allMeta,
         // Keep the Active Now strip and sidebar rows on the same exact-owner
         // route: source activation first, then canonical name-registry open.

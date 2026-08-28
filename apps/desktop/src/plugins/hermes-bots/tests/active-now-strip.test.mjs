@@ -46,6 +46,13 @@ test('activeBots includes the gateway-busy selected profile before its first res
   assert.ok(names.includes('analyst'))
 })
 
+test('activeBots includes a member whose group turn is working before its response lands', () => {
+  const activeBots = loadActiveBots()
+  const bots = [{ name: 'market-analyst', last_session: null }]
+  const names = activeBots(bots, 'default', 'open', NOW, ['legacy::market-analyst']).map(bot => bot.name)
+  assert.deepEqual(names, ['market-analyst'])
+})
+
 test('activeBots includes bots whose last message is inside the liveness window', () => {
   const activeBots = loadActiveBots()
   const names = activeBots(roster, 'default', 'open', NOW).map(bot => bot.name)
@@ -183,6 +190,9 @@ test('ActiveNowStrip renders above the roster, is a live region, and is click-ac
   // owner source, then resolves the profile's canonical name registry; no
   // renderer pointer or preview-derived session id participates.
   assert.match(source, /onOpen: bot => void openRosterBot\(bot\)/)
+  assert.match(source, /const groupActiveKeys = activeGroupMemberKeys\(groupRooms, roster, allMeta\)/)
+  assert.match(source, /activeBots\(roster, activeProfile, gatewayState, Date\.now\(\), groupActiveKeys\)/)
+  assert.match(source, /activeRosterKeys,\n\s+metaByName: allMeta/)
 
   const openStart = source.indexOf('async function openRosterBot(')
   assert.ok(openStart >= 0)
