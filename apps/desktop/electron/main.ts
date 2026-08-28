@@ -47,7 +47,7 @@ import {
 import { dashboardFallbackArgs, sourceDeclaresServe } from './backend-command'
 import { createBackendConnectionState } from './backend-connection-state'
 import { BackendDialClaims } from './backend-dial-claim'
-import { buildDesktopBackendEnv, hermesManagedNodePathEntries, normalizeHermesHomeRoot } from './backend-env'
+import { buildDesktopBackendEnv, normalizeHermesHomeRoot } from './backend-env'
 import {
   isReauthRequiredError,
   makeNousCloudBackendDownError,
@@ -225,6 +225,7 @@ import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
 import { resolveHudWindowing } from './hud-windowing'
+import { INSTALL_STAMP as BAKED_INSTALL_STAMP } from './install-stamp'
 import { createLinkTitleWindow, guardLinkTitleSession, readLinkTitleWindowTitle } from './link-title-window'
 import { ensureMainWindow } from './main-window-lifecycle'
 import {
@@ -266,6 +267,7 @@ import { loadNativeTokenSet, type NativeTokenStoreIo, persistNativeTokenSet } fr
 import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
 import { LEGACY_OAUTH_PARTITION, resolveOauthPartition } from './oauth-partition'
 import { createParentStartMarkerResolver, parentWatchdogEnv } from './parent-process-identity'
+import { adoptPayloadVenv, isBundledInstall, resolvePayload } from './payload-backend'
 import { registerPetOverlayIpc } from './pet-overlay-ipc'
 import {
   buildRegistryProfileRoutes,
@@ -406,7 +408,6 @@ import { hiddenWindowsChildOptions } from './windows-child-options'
 import {
   buildPathExtCandidates,
   chooseUpdaterArgs,
-  getVenvSitePackagesEntries,
   resolveVenvHermesCommand
 } from './windows-hermes-path'
 import {
@@ -721,11 +722,13 @@ function loadInstallStamp() {
   return null
 }
 
-const INSTALL_STAMP = loadInstallStamp()
+// The baked build-time constant (production bundles) wins; loadInstallStamp()
+// remains as the dev/extraResources fallback when nothing was baked.
+const INSTALL_STAMP = BAKED_INSTALL_STAMP ?? loadInstallStamp()
 
 if (INSTALL_STAMP) {
   console.log(
-    `[hermes] install stamp: ${INSTALL_STAMP.commit.slice(0, 12)}${INSTALL_STAMP.branch ? ` (${INSTALL_STAMP.branch})` : ''}${INSTALL_STAMP.dirty ? ' [DIRTY]' : ''} from ${INSTALL_STAMP.source || 'unknown'}`
+    `[hermes] install stamp: ${INSTALL_STAMP.commit ? INSTALL_STAMP.commit.slice(0, 12) : 'no-commit'}${INSTALL_STAMP.branch ? ` (${INSTALL_STAMP.branch})` : ''}${INSTALL_STAMP.dirty ? ' [DIRTY]' : ''} from ${INSTALL_STAMP.source || 'unknown'}`
   )
 } else if (IS_PACKAGED) {
   // Dev builds without a stamp are normal; packaged builds without one
@@ -791,10 +794,11 @@ function resolveHermesHome() {
 
 const HERMES_HOME = resolveHermesHome()
 
-function pathWithHermesManagedNode(...entries) {
-  const managed = hermesManagedNodePathEntries(HERMES_HOME).filter(directoryExists)
-
-  return [...managed, ...entries, process.env.PATH].filter(Boolean).join(path.delimiter)
+// The spawned `hermes update` / updater children compose managed-tool env
+// (node, git, uv) in-process via pm. Electron only prepends the explicit
+// entries the caller names (the venv bin for the hermes shim itself).
+function pathWithVenvBin(...entries) {
+  return [...entries, process.env.PATH].filter(Boolean).join(path.delimiter)
 }
 
 // ACTIVE_HERMES_ROOT — the canonical mutable Hermes install. Same path
@@ -1875,7 +1879,8 @@ let bootstrapState = {
   startedAt: null,
   completedAt: null,
   setupChoice: null,
-  unsupportedPlatform: null
+  unsupportedPlatform: null,
+  bundled: false
 }
 
 let firstRunSetupGate = null
@@ -1930,10 +1935,13 @@ function broadcastBootstrapEvent(ev) {
     bootstrapState.setupChoice = ev.active
       ? {
           platform: ev.platform,
-          activeRoot: ev.activeRoot
+          activeRoot: ev.activeRoot,
+          local: ev.local || 'none',
+          bundled: Boolean(ev.bundled)
         }
       : null
     bootstrapState.unsupportedPlatform = null
+    bootstrapState.bundled = Boolean(ev.bundled)
   } else if (ev.type === 'dismissed') {
     resetBootstrapSnapshot()
   }
@@ -1965,7 +1973,8 @@ function resetBootstrapSnapshot() {
     startedAt: null,
     completedAt: null,
     setupChoice: null,
-    unsupportedPlatform: null
+    unsupportedPlatform: null,
+    bundled: false
   }
 }
 
@@ -1974,7 +1983,9 @@ function promptFirstRunSetupChoice(backend) {
     type: 'setup-choice',
     active: true,
     platform: backend.platform || process.platform,
-    activeRoot: backend.activeRoot || ACTIVE_HERMES_ROOT
+    activeRoot: backend.activeRoot || ACTIVE_HERMES_ROOT,
+    local: backend.local || 'none',
+    bundled: isBundledInstall(process.resourcesPath, { fileExists })
   })
 }
 
@@ -2275,9 +2286,7 @@ function unwrapWindowsVenvHermesCommand(command, backendArgs) {
     directoryExists,
     canImportHermesCli,
     getVenvPython,
-    getVenvSitePackagesEntries,
     buildDesktopBackendEnv,
-    hermesHome: HERMES_HOME,
     resolvePath: (...segments) => path.resolve(...segments),
     dirname: p => path.dirname(p),
     basename: p => path.basename(p),
@@ -3634,6 +3643,18 @@ async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
     throw new Error('An update is already in progress.')
   }
 
+  // A bundled install ships its whole runtime as a sealed payload — there
+  // is no checkout to pull or venv to sync. New app release IS the update.
+  if (resolvePayload(process.resourcesPath, { fileExists, directoryExists, isWindows: IS_WINDOWS })) {
+    emitUpdateProgress({
+      stage: 'manual',
+      message: 'bundled install: update by installing the new app release',
+      percent: null
+    })
+
+    return { ok: true, manual: true, bundled: true }
+  }
+
   updateInFlight = true
 
   try {
@@ -3858,7 +3879,7 @@ async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
           ...process.env,
           HERMES_HOME,
           HERMES_UPDATE_STARTED_AT: String(updateStartedAt),
-          PATH: pathWithHermesManagedNode(venvBin)
+          PATH: pathWithVenvBin(venvBin)
         },
         detached: true,
         stdio: 'ignore'
@@ -3884,7 +3905,7 @@ async function applyUpdates(opts: { stopSafeBlockers?: boolean } = {}) {
         env: {
           ...process.env,
           HERMES_HOME,
-          PATH: pathWithHermesManagedNode(venvBin)
+          PATH: pathWithVenvBin(venvBin)
         },
         detached: true,
         stdio: 'ignore'
@@ -3962,6 +3983,16 @@ async function handOffWindowsBootstrapRecovery(reason) {
     return false
   }
 
+  // A bundled install does not own %LOCALAPPDATA%\hermes — the updater
+  // would try to heal a tree the app never created. The payload IS the
+  // runtime; recovery means reinstalling the app, not spawning the
+  // updater. (ensureRuntime's bundled guard also short-circuits before
+  // this call; this is the belt-and-suspenders check.)
+  if (isBundledInstall(process.resourcesPath, { fileExists })) {
+    rememberLog('[bootstrap] refusing updater recovery hand-off on a bundled install; reinstall the app')
+    return false
+  }
+
   const updater = resolveUpdaterBinary()
 
   if (!updater) {
@@ -4019,7 +4050,7 @@ async function handOffWindowsBootstrapRecovery(reason) {
     env: {
       ...process.env,
       HERMES_HOME,
-      PATH: pathWithHermesManagedNode(venvBin)
+      PATH: pathWithVenvBin(venvBin)
     },
     detached: true,
     stdio: 'ignore'
@@ -4249,7 +4280,7 @@ async function applyUpdatesPosixHandoff(opts: any) {
       ...process.env,
       HERMES_HOME,
       HERMES_UPDATE_STARTED_AT: String(updateStartedAt),
-      PATH: pathWithHermesManagedNode(path.join(updateRoot, 'venv', 'bin'))
+      PATH: pathWithVenvBin(path.join(updateRoot, 'venv', 'bin'))
     },
     detached: true,
     stdio: 'ignore'
@@ -4582,11 +4613,8 @@ function createPythonBackend(root, label, backendArgs, options: any = {}) {
     return null
   }
 
-  // The venv whose interpreter we selected is the venv whose site-packages
-  // belong on PYTHONPATH — findPythonForRoot may have picked `.venv` over
-  // `venv`, and mixing the two crashes the backend on its first native
-  // import (see venvRootForPython). Fall back to root/venv only for a
-  // system python, where the historical layout is the best guess.
+  // The venv interpreter self-locates (pyvenv.cfg) and `cwd: root` puts the
+  // checkout first on sys.path for `-m hermes_cli.main`. No PYTHONPATH.
   const venvRoot = venvRootForPython(python, root) ?? path.join(root, 'venv')
   const venvPython = getVenvPython(venvRoot)
   const command = IS_WINDOWS && fileExists(venvPython) ? venvPython : python
@@ -4596,14 +4624,14 @@ function createPythonBackend(root, label, backendArgs, options: any = {}) {
     label,
     command,
     args: ['-m', 'hermes_cli.main', ...backendArgs],
-    env: buildDesktopBackendEnv({
-      hermesHome: HERMES_HOME,
-      pythonPathEntries: [root, ...getVenvSitePackagesEntries(venvRoot)],
-      venvRoot
-    }),
+    env: buildDesktopBackendEnv(),
     root,
     bootstrap: Boolean(options.bootstrap),
-    shell: false
+    shell: false,
+    // A resolved local runtime — already on this machine (checkout or
+    // installed). The setup choice's local card reads this to offer the
+    // "use existing" variant instead of an install.
+    local: 'installed'
   }
 }
 
@@ -4620,18 +4648,84 @@ function createActiveBackend(backendArgs) {
     label: `Hermes at ${ACTIVE_HERMES_ROOT}`,
     command,
     args: ['-m', 'hermes_cli.main', ...backendArgs],
-    env: buildDesktopBackendEnv({
-      hermesHome: HERMES_HOME,
-      pythonPathEntries: [ACTIVE_HERMES_ROOT, ...getVenvSitePackagesEntries(VENV_ROOT)],
-      venvRoot: VENV_ROOT
-    }),
+    env: buildDesktopBackendEnv(),
     root: ACTIVE_HERMES_ROOT,
     bootstrap: true,
-    shell: false
+    shell: false,
+    local: 'installed'
   }
 }
 
 function resolveHermesBackend(backendArgs) {
+  // 0. Shipped payload — a bundled install carries the whole runtime under
+  //    resources/agent-payload (staged by `hermes pm bundle`). The venv's
+  //    interpreter self-locates once adoptPayloadVenv() has pointed it at
+  //    the shipped base python; HERMES_RUNTIME_DIR aims pm at the payload
+  //    store. Nothing installs on the user machine.
+  const payload = resolvePayload(process.resourcesPath, {
+    fileExists,
+    directoryExists,
+    isWindows: IS_WINDOWS
+  })
+
+  if (payload && adoptPayloadVenv(payload, { isWindows: IS_WINDOWS, log: rememberLog })) {
+    if (bootstrapRepairRequested) {
+      // A bundled payload is immutable — repair means "reinstall the app".
+      rememberLog('[payload] repair requested on a bundled install; the payload is read-only — ignoring')
+    }
+
+    // Bundled builds run the STORE python via the self-relative CLI shim
+    // (bin/hermes.exe — works on read-only MSIX, no pyvenv.cfg write). The
+    // shim reads bin/shim-target.txt and sets PYTHONPATH to the payload's
+    // repo + venv site-packages itself, so the backend needs only the
+    // managed-tools dir from us.
+    return {
+      kind: 'python',
+      label: `bundled payload at ${payload.root}`,
+      command: payload.shim,
+      args: [...backendArgs],
+      env: {
+        ...buildDesktopBackendEnv(),
+        HERMES_RUNTIME_DIR: payload.toolsDir
+      },
+      root: payload.repoDir,
+      bootstrap: false,
+      shell: false,
+      local: 'bundled'
+    }
+  }
+
+  // A bundled artifact that failed to resolve must NEVER fall through the
+  // ladder to bootstrap-needed: the payload IS the local Hermes, it is
+  // immutable (sealed at build time, often read-only MSIX), and running
+  // install.ps1 would download and install a SECOND, separate Hermes into
+  // the user's machine on top of one the app already carries. Skip ALL
+  // remaining local rungs — explicit dev overrides included; a developer
+  // who wants a checkout should run a non-bundled build
+  // (HERMES_DESKTOP_VARIANT unset → external stub → not bundled). The
+  // payload-healthy path above returns before this guard, so a working
+  // bundle is unaffected.
+  if (isBundledInstall(process.resourcesPath, { fileExists })) {
+    rememberLog(
+      '[bootstrap] bundled payload missing or damaged; REFUSING to run the installer — reinstall the app to restore the runtime'
+    )
+
+    return {
+      kind: 'bundled-unusable',
+      label: 'The Hermes runtime bundled with this app is missing or damaged; reinstall the app',
+      command: null,
+      args: backendArgs,
+      bootstrap: false,
+      env: {},
+      shell: false,
+      activeRoot: ACTIVE_HERMES_ROOT,
+      installStamp: INSTALL_STAMP,
+      isPackaged: IS_PACKAGED,
+      platform: process.platform,
+      local: 'bundled-damaged'
+    }
+  }
+
   // 1. Explicit override -- HERMES_DESKTOP_HERMES_ROOT points at a developer
   //    checkout. Honour it as-is (no bootstrap; the user is driving).
   const overrideRoot = process.env.HERMES_DESKTOP_HERMES_ROOT && path.resolve(process.env.HERMES_DESKTOP_HERMES_ROOT)
@@ -4743,7 +4837,8 @@ function resolveHermesBackend(backendArgs) {
           bootstrap: false,
           env: {},
           kind: 'command',
-          shell: shellForProbe
+          shell: shellForProbe,
+          local: 'installed'
         }
       }
 
@@ -4775,7 +4870,8 @@ function resolveHermesBackend(backendArgs) {
         args: ['-m', 'hermes_cli.main', ...backendArgs],
         bootstrap: false,
         env: {},
-        shell: false
+        shell: false,
+        local: 'installed'
       }
     }
 
@@ -4804,7 +4900,8 @@ function resolveHermesBackend(backendArgs) {
     activeRoot: ACTIVE_HERMES_ROOT,
     installStamp: INSTALL_STAMP, // may be null in dev
     isPackaged: IS_PACKAGED,
-    platform: process.platform
+    platform: process.platform,
+    local: 'none'
   }
 }
 
@@ -4824,6 +4921,39 @@ async function ensureRuntime(backend) {
   // (renderer window isn't created until later in startBackend). Phase 1E
   // will rewire startup to spawn the window first and route bootstrap events
   // to a renderer-side install overlay.
+  //
+  // Defense in depth: a bundled artifact must NEVER reach this branch. The
+  // resolver's bundled-unusable sentinel is the primary guard; this check
+  // covers any future path that produces bootstrap-needed on a bundled
+  // install (e.g. a stale repair flag racing the resolver).
+  if (backend.kind === 'bootstrap-needed' && isBundledInstall(process.resourcesPath, { fileExists })) {
+    rememberLog('[bootstrap] REFUSING installer on a bundled install; payload missing or damaged — reinstall the app')
+
+    const bundledError: Error & { isBootstrapFailure?: boolean } = new Error(
+      'This app bundles its own Hermes runtime, but the runtime files are missing or damaged. Reinstall Hermes Desktop to restore it.'
+    )
+
+    bundledError.isBootstrapFailure = true
+    bootstrapFailure = bundledError
+    throw bundledError
+  }
+
+  // A bundled install whose payload failed to resolve. The payload is the
+  // ONLY local runtime a bundle has (immutable, sealed at build time), so
+  // there is nothing to install or repair here — reinstall the app. The
+  // setup gate still lets the user connect to a REMOTE Hermes.
+  if (backend.kind === 'bundled-unusable') {
+    rememberLog('[bootstrap] bundled payload is unusable; no installer path exists — reinstall the app')
+
+    const bundledError: Error & { isBootstrapFailure?: boolean } = new Error(
+      'This app bundles its own Hermes runtime, but the runtime files are missing or damaged. Reinstall Hermes Desktop to restore it.'
+    )
+
+    bundledError.isBootstrapFailure = true
+    bootstrapFailure = bundledError
+    throw bundledError
+  }
+
   if (backend.kind === 'bootstrap-needed') {
     rememberLog('[bootstrap] no Hermes install found; starting first-launch bootstrap')
 
@@ -14486,6 +14616,17 @@ ipcMain.handle('hermes:bootstrap:reset', async () => {
   return { ok: true }
 })
 ipcMain.handle('hermes:bootstrap:repair', async () => {
+  // A bundled install's payload is immutable and sealed at build time —
+  // "repair" would re-run the installer against a separate
+  // %LOCALAPPDATA%\hermes tree the app doesn't own. The only repair for a
+  // damaged bundle is reinstalling the app itself. Refuse without touching
+  // bootstrapRepairRequested so a stale renderer can't drive an install.
+  if (isBundledInstall(process.resourcesPath, { fileExists })) {
+    rememberLog('[bootstrap] repair refused on a bundled install; repair means reinstalling the app')
+
+    return { ok: false, error: 'bundled-immutable' }
+  }
+
   // Forceful repair: force the next startHermes() through the full installer
   // (refreshing a broken/partial venv) and clear any latched failure + live
   // connection. The renderer reloads afterwards to re-drive the boot flow.
@@ -16012,6 +16153,20 @@ async function handleHermesApiRequest(request) {
   return response
 }
 
+// Format an api-request failure for desktop.log. The renderer only ever sees
+// the invoke rejection; the real stack lives here in main, so persist it
+// before rethrowing. Clamp: paths and error detail must not bloat the log.
+function formatApiRequestFailure(
+  request: { method?: string; path?: string } | null | undefined,
+  error: unknown
+): string {
+  const method = String(request?.method ?? 'GET').toUpperCase()
+  const path = String(request?.path ?? '(no path)').slice(0, 500)
+  const detail = error instanceof Error ? (error.stack ?? error.message) : String(error)
+
+  return `[hermes:api ${method} ${path}] ${detail}`.slice(0, 6000)
+}
+
 ipcMain.handle('hermes:api', async (_event, request) => {
   // Hold the deletion gate for BOTH profile deletes and renames: a concurrent
   // renderer reconnect entering ensureBackend() mid-mutation would otherwise
@@ -16020,26 +16175,34 @@ ipcMain.handle('hermes:api', async (_event, request) => {
   const mutatingProfile = deletingProfile || profileRenameFromRequest(request)?.oldName || null
   const registryConnectionId = apiRequestRegistryConnectionId(request)
 
-  if (deletingProfile && registryConnectionId) {
-    return dispatchConnectionScopedProfileDelete(request, {
-      acquire: profile => profileDeletionGate.acquire(profile),
-      connectionKind: connectionId => registryConnectionKind(connectionId),
-      dispatch: routeProfile =>
-        dispatchRegistryApiRequest(request, registryConnectionId, routeProfile, deletingProfile),
-      isDefaultProfile: profile => profile === 'default',
-      isValidProfileName: profile => PROFILE_NAME_RE.test(profile),
-      prepareLocal: localRequest => prepareProfileDeleteRequest(localRequest).then(() => undefined),
-      teardownConnection: (connectionId, profile) => teardownConnectionScopedProfileBackend(connectionId, profile)
-    })
+  try {
+    if (deletingProfile && registryConnectionId) {
+      return await dispatchConnectionScopedProfileDelete(request, {
+        acquire: profile => profileDeletionGate.acquire(profile),
+        connectionKind: connectionId => registryConnectionKind(connectionId),
+        dispatch: routeProfile =>
+          dispatchRegistryApiRequest(request, registryConnectionId, routeProfile, deletingProfile),
+        isDefaultProfile: profile => profile === 'default',
+        isValidProfileName: profile => PROFILE_NAME_RE.test(profile),
+        prepareLocal: localRequest => prepareProfileDeleteRequest(localRequest).then(() => undefined),
+        teardownConnection: (connectionId, profile) => teardownConnectionScopedProfileBackend(connectionId, profile)
+      })
+    }
+
+    if (!mutatingProfile) {
+      return await handleHermesApiRequest(request)
+    }
+
+    const releaseProfileDeletion = profileDeletionGate.acquire(mutatingProfile)
+
+    return await handleHermesApiRequest(request).finally(releaseProfileDeletion)
+  } catch (error) {
+    // Persist the failure (full stack) before the rejection crosses to the
+    // renderer, where the invoke wrapper strips it to a one-line message.
+    rememberLog(formatApiRequestFailure(request, error))
+    flushDesktopLogBufferSync()
+    throw error
   }
-
-  if (!mutatingProfile) {
-    return handleHermesApiRequest(request)
-  }
-
-  const releaseProfileDeletion = profileDeletionGate.acquire(mutatingProfile)
-
-  return handleHermesApiRequest(request).finally(releaseProfileDeletion)
 })
 
 // One deduper per cross-window cue — the choke point every window shares. Main
@@ -16820,6 +16983,21 @@ ipcMain.on('hermes:logs:renderer-error', (_event, report) => {
   flushDesktopLogBufferSync()
 })
 
+// Renderer error toasts (notifyError): the toast shows the summarized copy,
+// so the caller posts the full error here for desktop.log. Fire-and-forget,
+// like renderer-error — the toast must never depend on this round-trip.
+// Clamp: the line is renderer-supplied.
+ipcMain.on('hermes:logs:renderer-line', (_event, line) => {
+  const text = typeof line === 'string' ? line.slice(0, 6000) : ''
+
+  if (!text) {
+    return
+  }
+
+  rememberLog(text)
+  flushDesktopLogBufferSync()
+})
+
 // Local filesystem + plugin-root IPC (readDir/reveal/rename/trash/…) — see fs-ipc.ts.
 registerFsIpc({
   hermesHome: HERMES_HOME,
@@ -17220,6 +17398,17 @@ function handleDeepLink(url) {
     params[k] = v
   })
   const payload = { kind, name, params }
+
+  // Route the Windows Copilot hardware key (registered by the MSIX
+  // copilotkeyprovider fragment). quick-entry is the eventual summon; for
+  // now it falls through to the renderer's deep-link listener. stop and
+  // unknown copilot-key paths are activation noise and must not reach the
+  // renderer (a tap fires start+stop nearly together; acting on stop would
+  // undo the summon).
+  if (kind === 'copilot-key' && name !== 'start') {
+    rememberLog(`[deeplink] ignoring copilot-key path: ${name}`)
+    return
+  }
 
   if (!_rendererReadyForDeepLink || !mainWindow || mainWindow.isDestroyed()) {
     _pendingDeepLink = payload

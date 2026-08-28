@@ -101,10 +101,9 @@ def _anydoc() -> Optional[Any]:
         ):
             return None
         try:
-            from tools.lazy_deps import ensure as _lazy_ensure
+            from pm import ensure_import as _lazy_ensure
 
-            # prompt=False: read_file must never block on an install prompt.
-            _lazy_ensure("tool.doc_extract", prompt=False)
+            _lazy_ensure("doc-extract")
         except Exception:
             _anydoc_failed_at = time.monotonic()
             return None
@@ -504,7 +503,7 @@ def _notebook_outputs(cell: dict, jq_pointer: str = "", filename: str = "") -> s
 
 def _extract_notebook(path: str) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:
             nb = json.load(fh)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ExtractionError(f"Not a valid notebook: {exc}") from exc

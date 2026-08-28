@@ -353,7 +353,7 @@ _HERMES_PROVIDER_ENV_BLOCKLIST = _build_provider_env_blocklist()
 # system/venv Pythons — to the Hermes venv's stdlib, which crashes with
 # version-mismatch errors before a child script even imports a package
 # (#75018). Hermes itself treats PYTHONHOME as contamination in its own
-# child processes (managed_uv.py, sqlite_runtime.py), so stripping it from
+# child processes (sqlite_runtime.py), so stripping it from
 # subprocess envs is consistent. Users who need PYTHONHOME for a specific
 # child can set it explicitly in the command.
 #
@@ -617,7 +617,9 @@ _ALWAYS_STRIP_KEYS: frozenset[str] = frozenset({
 })
 
 
-def hermes_subprocess_env(*, inherit_credentials: bool = False) -> dict[str, str]:
+def hermes_subprocess_env(
+    *, inherit_credentials: bool = False, base_env: dict[str, str] | None = None
+) -> dict[str, str]:
     """Build a sanitized environment dict for a spawned subprocess.
 
     Centralized helper for the **non-terminal** spawn surface (browser,
@@ -648,8 +650,12 @@ def hermes_subprocess_env(*, inherit_credentials: bool = False) -> dict[str, str
     needs ``BROWSERBASE_API_KEY`` / ``FIRECRAWL_API_KEY``) should call with
     ``inherit_credentials=False`` and copy just those keys back from
     ``os.environ`` into the returned dict.
+
+    ``base_env`` swaps the starting environment (default ``os.environ``) —
+    for callers that already hold a curated env (pm's sanitized uv env) and
+    want the strip policy applied on top of it.
     """
-    env = os.environ.copy()
+    env = dict(base_env) if base_env is not None else os.environ.copy()
 
     # Tier 1 — always strip.
     for key in _ALWAYS_STRIP_KEYS:
@@ -1194,7 +1200,7 @@ def _managed_runtime_path_entries() -> list[str]:
     itself, so on a machine where Hermes provisioned its own toolchain a
     command the agent runs resolves a system copy instead — or nothing at all:
 
-    - ``$HERMES_HOME/node`` (+ ``/bin``) — installed to satisfy the desktop and
+    - the pm store's node/npm entries — installed to satisfy the desktop and
       browser toolchain. ``tools/browser_tool.py`` already does this for its own
       subprocesses; the agent's shell deserves the same.
     - ``$HERMES_HOME/bin`` — the managed ``uv``. ``install.sh`` writes it there
@@ -1202,13 +1208,16 @@ def _managed_runtime_path_entries() -> list[str]:
       uv is the managed one looks uv-less to both the agent and the model.
 
     Resolved per call rather than cached in a module constant because
-    ``get_hermes_home()`` is profile-scoped and a managed tree can appear
-    mid-process (``heal_hermes_managed_node``, a first browser install).
+    ``get_hermes_home()`` is profile-scoped and a managed runtime can appear
+    mid-process (a lazy pm install, a first browser install).
     """
     try:
-        from hermes_constants import get_hermes_home, iter_hermes_node_dirs
+        import pm
+        from hermes_constants import get_hermes_home
 
-        candidates = [*iter_hermes_node_dirs(), get_hermes_home() / "bin"]
+        env = pm.env_for("npm", base_env={"PATH": ""})
+        managed = [Path(d) for d in env.get("PATH", "").split(os.pathsep) if d]
+        candidates = [*managed, get_hermes_home() / "bin"]
         return [str(d) for d in candidates if d.is_dir()]
     except Exception:
         return []
@@ -1758,7 +1767,7 @@ class LocalEnvironment(BaseEnvironment):
     def get_temp_dir(self) -> str:
         """Return a shell-safe writable temp dir for local execution.
 
-        Termux does not provide /tmp by default, but exposes a POSIX TMPDIR.
+        Some Unix hosts do not provide /tmp but do export a POSIX TMPDIR.
         Prefer POSIX-style env vars when available, keep using /tmp on regular
         Unix systems, and only fall back to tempfile.gettempdir() when it also
         resolves to a POSIX path.
