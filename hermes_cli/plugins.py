@@ -5584,6 +5584,28 @@ class PluginManager:
         system prompt stays identical across turns so cached tokens
         are reused.  All injected context is ephemeral — never
         persisted to session DB.
+
+        A callback may also return a ``runtime_override`` dict (optionally
+        alongside ``context``) to proactively override LLM API call
+        parameters for the current turn: ::
+
+            {"context": "recalled text...",
+             "runtime_override": {
+                 "model": "gpt-5.6",
+                 "provider": "openai",
+                 "base_url": "https://api.openai.com/v1",
+                 "api_key": "sk-...",
+                 "api_mode": "chat_completions",
+             }}
+
+        The override is applied before API kwargs/client resolution (proactive,
+        unlike the error-driven failover redirect), is ephemeral and turn-
+        scoped, and is never written into session history.  Unsupported keys
+        are logged and ignored.  ``system_prompt`` is intentionally NOT
+        supported: it is the prompt-cache prefix (byte-stable for the life of
+        a conversation), so overriding it would invalidate the cache and drop
+        the core instructions.  ``api_mode`` is validated against the known
+        wire protocols.
         """
         # Most legacy observer hooks carry the shared telemetry marker. Gateway
         # platform events define event-local additive envelopes instead: injecting
