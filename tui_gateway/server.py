@@ -39,6 +39,7 @@ from agent.compaction_display import project_compaction_message_for_display
 from agent.skill_commands import describe_skill_invocation
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from tui_gateway import git_probe
+from tui_gateway.subagent_progress import build_subagent_progress_payload
 from tui_gateway.turn_marker import (
     clear_turn_marker,
     read_turn_marker,
@@ -7576,59 +7577,9 @@ def _on_tool_progress(
         _emit("moa.phase", sid, phase_payload)
         return
     if event_type.startswith("subagent."):
-        payload = {
-            "goal": str(_kwargs.get("goal") or ""),
-            "task_count": int(_kwargs.get("task_count") or 1),
-            "task_index": int(_kwargs.get("task_index") or 0),
-        }
-        # Identity fields for the TUI spawn tree.  All optional — older
-        # emitters that omit them fall back to flat rendering client-side.
-        if _kwargs.get("subagent_id"):
-            payload["subagent_id"] = str(_kwargs["subagent_id"])
-        if _kwargs.get("parent_id"):
-            payload["parent_id"] = str(_kwargs["parent_id"])
-        if _kwargs.get("child_session_id"):
-            payload["child_session_id"] = str(_kwargs["child_session_id"])
-        if _kwargs.get("depth") is not None:
-            payload["depth"] = int(_kwargs["depth"])
-        if _kwargs.get("model"):
-            payload["model"] = str(_kwargs["model"])
-        if _kwargs.get("tool_count") is not None:
-            payload["tool_count"] = int(_kwargs["tool_count"])
-        if _kwargs.get("toolsets"):
-            payload["toolsets"] = [str(t) for t in _kwargs["toolsets"]]
-        # Per-branch rollups emitted on subagent.complete (features 1+2+4).
-        for int_key in (
-            "input_tokens",
-            "output_tokens",
-            "reasoning_tokens",
-            "api_calls",
-        ):
-            val = _kwargs.get(int_key)
-            if val is not None:
-                try:
-                    payload[int_key] = int(val)
-                except (TypeError, ValueError):
-                    pass
-        if _kwargs.get("files_read"):
-            payload["files_read"] = [str(p) for p in _kwargs["files_read"]]
-        if _kwargs.get("files_written"):
-            payload["files_written"] = [str(p) for p in _kwargs["files_written"]]
-        if _kwargs.get("output_tail"):
-            payload["output_tail"] = list(_kwargs["output_tail"])  # list of dicts
-        if name:
-            payload["tool_name"] = str(name)
-        if preview:
-            payload["text"] = str(preview)
-        if _kwargs.get("status"):
-            payload["status"] = str(_kwargs["status"])
-        if _kwargs.get("summary"):
-            payload["summary"] = str(_kwargs["summary"])
-        if _kwargs.get("duration_seconds") is not None:
-            payload["duration_seconds"] = float(_kwargs["duration_seconds"])
-        if preview and event_type == "subagent.tool":
-            payload["tool_preview"] = str(preview)
-            payload["text"] = str(preview)
+        # Transport stays here; projection semantics live in a bounded shard so
+        # new delegation evidence does not regrow this god-file.
+        payload = build_subagent_progress_payload(event_type, name, preview, _kwargs)
         # subagent.text is the child's per-token reply, relayed solely to feed a
         # watch window's live mirror. It is meaningless on the parent session
         # (which shows the child via the spawn tree, not its reply body), so
