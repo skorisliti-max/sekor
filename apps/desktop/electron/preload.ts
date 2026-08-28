@@ -75,6 +75,19 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       return () => ipcRenderer.removeListener('hermes:pet-overlay:control', listener)
     }
   },
+  composerPersistence: {
+    mutate: request => ipcRenderer.sendSync('hermes:composer-persistence:mutate', request)
+  },
+  composerQueueDrain: {
+    begin: request => ipcRenderer.sendSync('hermes:composer-queue-drain:begin', request),
+    excluded: request => ipcRenderer.sendSync('hermes:composer-queue-drain:excluded', request),
+    handoff: request => ipcRenderer.sendSync('hermes:composer-queue-drain:handoff', request),
+    rollbackHandoff: transactionId =>
+      ipcRenderer.sendSync('hermes:composer-queue-drain:rollback-handoff', transactionId),
+    finalizeHandoff: transactionId =>
+      ipcRenderer.sendSync('hermes:composer-queue-drain:finalize-handoff', transactionId),
+    finish: token => ipcRenderer.sendSync('hermes:composer-queue-drain:finish', token)
+  },
   // HUD mode: the chrome-free floating chat. A full app renderer (own gateway)
   // sized as a floating bar, so it mounts the real composer. Main owns the
   // window; `onChanged` keeps every window's toggle truthful.
@@ -97,9 +110,9 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
     // user's translucency setting to decide the native frost (macOS vibrancy /
     // Windows 11 DWM backdrop) — see hudFrostFor.
     setFrost: showing => ipcRenderer.invoke('hermes:hud:frost', showing),
-    // The HUD tells main which session it is on; main hands that back to the
-    // app window when the HUD closes, so the app can re-home onto it.
-    setSession: sessionId => ipcRenderer.send('hermes:hud:session', sessionId),
+    // The HUD tells main its exact chat identity. A null session carries its
+    // New Chat generation so the app can re-home onto the same draft on close.
+    setSession: state => ipcRenderer.send('hermes:hud:session', state),
     onGoto: callback => {
       const listener = (_event, sessionId) => callback(sessionId)
       ipcRenderer.on('hermes:hud:goto', listener)

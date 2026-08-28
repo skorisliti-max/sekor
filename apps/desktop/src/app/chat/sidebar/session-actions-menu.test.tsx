@@ -2,14 +2,30 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { atom } from 'nanostores'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { ownerQualifiedSessionIdentity } from '@/lib/session-row-identity'
+import { $unreadFinishedSessionIds } from '@/store/session'
+
 import { SessionActionsMenu, SessionContextMenu } from './session-actions-menu'
 
-afterEach(cleanup)
+const { ackStoredSessionId, markSessionRead, openSession } = vi.hoisted(() => ({
+  ackStoredSessionId: vi.fn(),
+  markSessionRead: vi.fn(),
+  openSession: vi.fn()
+}))
+
+afterEach(() => {
+  cleanup()
+  $unreadFinishedSessionIds.set([])
+  ackStoredSessionId.mockClear()
+  markSessionRead.mockClear()
+  openSession.mockClear()
+})
 
 // Exercises the real SessionActionsMenu end-to-end (no DropdownMenu mock) so
 // a broken asChild composition on the kebab trigger fails here — the menu
 // must still open on click.
 
+vi.mock('@/app/open-session', () => ({ openSession }))
 vi.mock('@/components/pane-shell/tree/store', () => ({
   closeAllTreeTabs: vi.fn(),
   closeOtherTreeTabs: vi.fn(),
@@ -55,6 +71,9 @@ vi.mock('@/i18n', () => ({
           export: 'Export',
           hideTabBar: 'Hide tab bar',
           markRead: 'Mark as read',
+          markUnread: 'Mark as unread',
+          newWindow: 'Open in new window',
+          openInNewTab: 'Open in new tab',
           pin: 'Pin',
           rename: 'Rename',
           renameDesc: 'Leave empty to clear.',
@@ -89,7 +108,7 @@ vi.mock('@/store/session', () => ({
   $selectedStoredSessionId: atom<null | string>(null),
   $sessions: atom<unknown[]>([]),
   $unreadFinishedSessionIds: atom<string[]>([]),
-  markSessionRead: vi.fn(),
+  markSessionRead,
   sessionMatchesStoredId: vi.fn(() => false),
   sessionPinId: vi.fn((s: { id: string }) => s.id),
   setSessions: vi.fn()
@@ -103,9 +122,10 @@ vi.mock('@/store/session-states', () => ({
   closeAllOpenSessionTiles: vi.fn(),
   openSessionTile: vi.fn()
 }))
+vi.mock('@/store/session-unread', () => ({ ackStoredSessionId }))
 vi.mock('@/store/windows', () => ({
   canOpenSessionInTerminal: () => false,
-  canOpenSessionWindow: () => false,
+  canOpenSessionWindow: () => true,
   isBrowserWindow: () => false,
   isSecondaryWindow: () => false,
   openSessionInNewWindow: vi.fn(),
@@ -123,6 +143,60 @@ function renderMenu() {
 }
 
 describe('SessionActionsMenu', () => {
+  it('opens a duplicate session window with the row exact owner route', async () => {
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    render(
+      <SessionActionsMenu ownerRoute={ownerRoute} sessionId="duplicate-id" title="Owner B session">
+        <button aria-label="Session actions" type="button">
+          ⋮
+        </button>
+      </SessionActionsMenu>
+    )
+
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Open in new window' }))
+
+    expect(openSession).toHaveBeenCalledWith('duplicate-id', expect.any(Function), 'window', {
+      ownerRoute,
+      workspaceMode: 'sessions'
+    })
+  })
+
+  it('reads and clears only the exact-owner transient unread marker', async () => {
+    const onToggleUnread = vi.fn()
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    $unreadFinishedSessionIds.set([
+      ownerQualifiedSessionIdentity(ownerRoute.connectionId, ownerRoute.profile, 'duplicate-id')
+    ])
+    render(
+      <SessionActionsMenu
+        onToggleUnread={onToggleUnread}
+        ownerRoute={ownerRoute}
+        sessionId="duplicate-id"
+        title="Owner B session"
+      >
+        <button aria-label="Session actions" type="button">
+          ⋮
+        </button>
+      </SessionActionsMenu>
+    )
+
+    const trigger = screen.getByRole('button', { name: 'Session actions' })
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.pointerUp(trigger, { button: 0, pointerType: 'mouse' })
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Mark as read' }))
+
+    expect(markSessionRead).toHaveBeenCalledWith('duplicate-id', ownerRoute)
+    expect(ackStoredSessionId).toHaveBeenCalledWith('duplicate-id', ownerRoute)
+    expect(onToggleUnread).not.toHaveBeenCalled()
+  })
+
   it('opens the dropdown on click without a tooltip on the kebab', async () => {
     renderMenu()
 

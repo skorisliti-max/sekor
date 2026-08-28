@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
 import type { SessionInfo } from '@/types/hermes'
 
 import {
@@ -21,7 +22,7 @@ import {
   showsRunningArc,
   unreadSessionCount
 } from './session-dot-state'
-import { clearAllSessionStates, publishSessionState } from './session-states'
+import { clearAllSessionStates, publishSessionState, recordSessionEventScope } from './session-states'
 import { $unreadWriteGuard } from './session-unread-remote'
 import { $subagentsBySession, type SubagentProgress } from './subagents'
 
@@ -105,6 +106,27 @@ describe('$delegatingSessionIds', () => {
 const storedRow = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
   ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
 
+describe('exact-owner dot state', () => {
+  afterEach(() => {
+    clearAllSessionStates()
+    $sessions.set([])
+  })
+
+  it('does not paint a duplicate row from another owner as working', () => {
+    const ownerA = storedRow('shared', { connection_id: 'source-a', profile: 'default' })
+    const ownerB = storedRow('shared', { connection_id: 'source-b', profile: 'default' })
+
+    setSessions([ownerA, ownerB])
+    recordSessionEventScope({ connectionId: 'source-a', profile: 'default', session_id: 'runtime-a' })
+    recordSessionEventScope({ connectionId: 'source-b', profile: 'default', session_id: 'runtime-b' })
+    publishSessionState('runtime-a', { ...createClientSessionState('shared'), busy: true })
+    publishSessionState('runtime-b', { ...createClientSessionState('shared'), busy: false })
+
+    expect($sessionDotStateById.get()[sessionRowIdentity(ownerA)]).toBe('working')
+    expect($sessionDotStateById.get()[sessionRowIdentity(ownerB)]).toBeUndefined()
+  })
+})
+
 describe('persisted unread (backend watermark)', () => {
   beforeEach(() => {
     clearAllSessionStates()
@@ -156,6 +178,24 @@ describe('persisted unread (backend watermark)', () => {
     expired.set('s1', { at: Date.now() - 60_000, value: true })
     $unreadWriteGuard.set(expired)
     expect($sessionDotStateById.get()['s1']).not.toBe('unread')
+  })
+
+  it('fences only the exact optimistic twin from a stale list page', () => {
+    const ownerA = storedRow('shared', { connection_id: 'source-a', profile: 'worker', unread: false })
+    const ownerB = storedRow('shared', { connection_id: 'source-b', profile: 'worker', unread: false })
+    const guard = new Map($unreadWriteGuard.get())
+
+    guard.set(sessionRowIdentity(ownerB), {
+      at: Date.now(),
+      ownerRoute: { connectionId: 'source-b', profile: 'worker' },
+      storedId: 'shared',
+      value: true
+    })
+    $unreadWriteGuard.set(guard)
+    setSessions([ownerA, ownerB])
+
+    expect($sessionDotStateById.get()[sessionRowIdentity(ownerA)]).not.toBe('unread')
+    expect($sessionDotStateById.get()[sessionRowIdentity(ownerB)]).toBe('unread')
   })
 
   it('leaves a row alone when the backend omits the flag (older runtime)', () => {

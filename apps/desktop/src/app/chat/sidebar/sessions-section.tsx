@@ -16,10 +16,14 @@ import {
   type SidebarListRow,
   toSessionRows
 } from '@/lib/session-date-groups'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { sessionPinId } from '@/store/session'
 import { $sessionDotStateById, hasLiveTurn } from '@/store/session-dot-state'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
+
+import { sessionRowOwnerRoute } from '../session-row-owner'
 
 import { SidebarDateDivider, SidebarSectionMeta } from './chrome'
 import { orderRowsWithinGroups, reorderableRowIds } from './order'
@@ -99,12 +103,13 @@ interface SidebarSessionsSectionProps {
   onToggle: () => void
   sessions: SessionInfo[]
   activeSessionId: null | string
+  activeSessionIdentity?: null | string
   onResumeSession: (sessionId: string, session?: SessionInfo) => void
-  onDeleteSession: (sessionId: string) => void
-  onArchiveSession: (sessionId: string) => void
-  onBranchSession?: (sessionId: string, profile?: string) => void
+  onDeleteSession: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
+  onArchiveSession: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
+  onBranchSession?: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
   onTogglePin: (sessionId: string) => void
-  onToggleUnread: (sessionId: string) => void
+  onToggleUnread: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
   onNewSessionInWorkspace?: (path: null | string) => void
   pinned: boolean
   rootClassName?: string
@@ -177,6 +182,7 @@ export function SidebarSessionsSection({
   onToggle,
   sessions,
   activeSessionId,
+  activeSessionIdentity,
   onResumeSession,
   onDeleteSession,
   onArchiveSession,
@@ -249,16 +255,21 @@ export function SidebarSessionsSection({
 
   const renderRow = useCallback(
     (session: SessionInfo, draggable: boolean, branchStem?: string) => {
+      const ownerRoute = sessionRowOwnerRoute(session)
+
       const rowProps = {
         branchStem,
         card,
         isPinned: pinned,
-        isSelected: session.id === activeSessionId,
-        onArchive: () => onArchiveSession(session.id),
-        onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile) : undefined,
-        onDelete: () => onDeleteSession(session.id),
+        isSelected:
+          activeSessionIdentity !== undefined
+            ? activeSessionIdentity !== null && sessionRowIdentity(session) === activeSessionIdentity
+            : session.id === activeSessionId,
+        onArchive: () => onArchiveSession(session.id, ownerRoute),
+        onBranch: onBranchSession ? () => onBranchSession(session.id, ownerRoute) : undefined,
+        onDelete: () => onDeleteSession(session.id, ownerRoute),
         onPin: () => onTogglePin(sessionPinId(session)),
-        onToggleUnread: () => onToggleUnread(session.id),
+        onToggleUnread: () => onToggleUnread(session.id, ownerRoute),
         onResume: () => onResumeSession(session.id, session),
         reorderable: draggable && !branchStem,
         session,
@@ -266,17 +277,17 @@ export function SidebarSessionsSection({
         unread: session.unread === true
       }
 
-      // Key by (profile, id): twins with the same stored id in two profiles
-      // are distinct rows (#92454) — a bare-id key makes React misattribute
-      // one twin's rendered state to the other.
+      const rowIdentity = sessionRowIdentity(session)
+
       return draggable && !branchStem ? (
-        <SortableSidebarSessionRow key={`${session.profile ?? ''}::${session.id}`} {...rowProps} />
+        <SortableSidebarSessionRow key={rowIdentity} {...rowProps} />
       ) : (
-        <SidebarSessionRow key={`${session.profile ?? ''}::${session.id}`} {...rowProps} />
+        <SidebarSessionRow key={rowIdentity} {...rowProps} />
       )
     },
     [
       activeSessionId,
+      activeSessionIdentity,
       card,
       onArchiveSession,
       onBranchSession,
@@ -347,7 +358,7 @@ export function SidebarSessionsSection({
         : grouping === 'status'
           ? groupEntriesByStatus(
               displayEntries,
-              entry => hasLiveTurn(dotStates[entry.session.id] ?? 'idle'),
+              entry => hasLiveTurn(dotStates[sessionRowIdentity(entry.session)] ?? 'idle'),
               statusDividerLabels
             )
           : toSessionRows(displayEntries)
@@ -460,6 +471,7 @@ export function SidebarSessionsSection({
     const virtual = (
       <VirtualSessionList
         activeSessionId={activeSessionId}
+        {...(activeSessionIdentity !== undefined ? { activeSessionIdentity } : {})}
         card={card}
         className={contentClassName}
         dividerAction={dividerAction}
@@ -534,7 +546,7 @@ interface SortableSessionRowProps {
 }
 
 function SortableSidebarSessionRow(props: SortableSessionRowProps) {
-  return <SidebarSessionRow {...props} {...useSortableBindings(props.session.id)} />
+  return <SidebarSessionRow {...props} {...useSortableBindings(sessionRowIdentity(props.session))} />
 }
 
 function SortableProjectOverviewRow(props: React.ComponentProps<typeof ProjectOverviewRow>) {

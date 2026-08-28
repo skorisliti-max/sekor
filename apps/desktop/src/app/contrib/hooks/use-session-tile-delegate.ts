@@ -13,14 +13,27 @@ import {
   readOnlyRuntimeIdFor,
   resumeWithStoredTranscriptFallback
 } from '@/store/read-only-transcript'
-import { knownSessionOwner, ownerLookupSessionRows } from '@/store/session'
+import { $sessions, knownSessionOwner, ownerLookupSessionRows, resolveComposerSessionKey } from '@/store/session'
 import { assertSessionOwnerResolved } from '@/store/session-owner-resolution'
-import { requestForSessionProfile, type SessionOwnerScope } from '@/store/session-request-router'
-import { publishSessionState, sessionTileOwnerRoute, setSessionTileDelegate } from '@/store/session-states'
+import {
+  requestForSessionProfile,
+  type SessionOwnerRoute,
+  type SessionOwnerScope
+} from '@/store/session-request-router'
+import {
+  publishSessionState,
+  sessionTileIdentity,
+  sessionTileOwnerGeneration,
+  sessionTileOwnerRoute,
+  setSessionTileDelegate
+} from '@/store/session-states'
 import type { SessionResumeResponse } from '@/types/hermes'
 
 import type { usePromptActions } from '../../session/hooks/use-prompt-actions'
-import { singleFlightSessionResume } from '../../session/hooks/use-prompt-actions/single-flight-resume'
+import {
+  canonicalSessionResumeIdentity,
+  singleFlightSessionResume
+} from '../../session/hooks/use-prompt-actions/single-flight-resume'
 import { markSessionRecentlyInterrupted, withSessionNotFoundResume } from '../../session/hooks/use-prompt-actions/utils'
 import { resolveSessionOwner } from '../../session/hooks/use-session-actions/utils'
 import type { useSessionStateCache } from '../../session/hooks/use-session-state-cache'
@@ -29,10 +42,10 @@ import type { GatewayRequester } from '../types'
 type SessionStateCache = ReturnType<typeof useSessionStateCache>
 
 interface SessionTileDelegateParams {
-  archiveSession: (storedSessionId: string) => Promise<unknown>
-  branchStoredSession: (storedSessionId: string) => Promise<unknown>
+  archiveSession: (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => Promise<unknown>
+  branchStoredSession: (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => Promise<unknown>
   executeSlashCommand: ReturnType<typeof usePromptActions>['executeSlashCommand']
-  removeSession: (storedSessionId: string) => Promise<unknown>
+  removeSession: (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => Promise<unknown>
   requestGateway: GatewayRequester
   runtimeIdByStoredSessionIdRef: SessionStateCache['runtimeIdByStoredSessionIdRef']
   sessionStateByRuntimeIdRef: SessionStateCache['sessionStateByRuntimeIdRef']
@@ -57,6 +70,9 @@ export function useSessionTileDelegate({
   updateSessionState
 }: SessionTileDelegateParams): void {
   useEffect(() => {
+    const ownerIdentityByRuntimeId = new Map<string, string>()
+    const tileIdentityByRuntimeId = new Map<string, string>()
+
     // A tile's runtime binding can die the same way the foreground's does
     // (sleep/wake, backend restart). The cache maps stored -> runtime, so walk
     // it backwards to find the durable id this runtime belongs to.
@@ -98,38 +114,68 @@ export function useSessionTileDelegate({
       return owner
     }
 
-    const requestForStoredSession = async <T>(
-      storedSessionId: string,
-      method: string,
-      params: Record<string, unknown>,
-      timeoutMs?: number
-    ): Promise<T> => {
-      const owner = await ownerForStoredSession(storedSessionId)
+    const coordinationIdentity = (storedSessionId: string, owner: SessionOwnerScope): string => {
+      const lineageOwner = typeof owner === 'string' ? { connectionId: 'local', profile: owner } : (owner ?? undefined)
 
-      return requestForSessionProfile<T>(owner, requestGateway, method, params, timeoutMs)
+      const durableId = resolveComposerSessionKey(storedSessionId, $sessions.get(), lineageOwner) ?? storedSessionId
+
+      return canonicalSessionResumeIdentity(durableId, owner)
     }
 
     setSessionTileDelegate({
-      archiveSession: async storedSessionId => {
-        await archiveSession(storedSessionId)
+      archiveSession: async (storedSessionId, ownerRoute) => {
+        if (ownerRoute) {
+          await archiveSession(storedSessionId, ownerRoute)
+        } else {
+          await archiveSession(storedSessionId)
+        }
       },
-      branchSession: async storedSessionId => {
-        await branchStoredSession(storedSessionId)
+      branchSession: async (storedSessionId, ownerRoute) => {
+        if (ownerRoute) {
+          await branchStoredSession(storedSessionId, ownerRoute)
+        } else {
+          await branchStoredSession(storedSessionId)
+        }
       },
-      deleteSession: async storedSessionId => {
-        await removeSession(storedSessionId)
+      deleteSession: async (storedSessionId, ownerRoute) => {
+        if (ownerRoute) {
+          await removeSession(storedSessionId, ownerRoute)
+        } else {
+          await removeSession(storedSessionId)
+        }
       },
-      executeSlash: async (rawCommand, sessionId) => {
-        await executeSlashCommand(rawCommand, { sessionId })
+      executeSlash: async (rawCommand, sessionId, options) => {
+        const discoveredStoredSessionId = storedSessionIdForRuntime(sessionId)
+
+        const storedSessionId =
+          options?.storedSessionId !== undefined ? options.storedSessionId : discoveredStoredSessionId
+
+        const owner = storedSessionId ? await ownerForStoredSession(storedSessionId) : undefined
+
+        const composerStorageScope =
+          options?.composerStorageScope !== undefined
+            ? options.composerStorageScope
+            : storedSessionId && owner
+              ? coordinationIdentity(storedSessionId, owner)
+              : undefined
+
+        return await executeSlashCommand(rawCommand, {
+          ...(storedSessionId ? { storedSessionId } : {}),
+          ...(composerStorageScope !== undefined ? { composerStorageScope } : {}),
+          ...(options?.fromQueue ? { fromQueue: true } : {}),
+          sessionId
+        })
       },
       // Gateway reconnect (sleep/wake, backend respawn): every stored→runtime
       // binding recorded pre-reconnect points at a runtime id the respawned
       // backend no longer knows. Drop the map so resumeTile's warm path can't
       // re-bind a tile to a dead runtime; live bindings re-record from
       // post-reconnect events and fresh resumes.
-      invalidateRuntimeBindings: preserveStoredSessionIds => {
-        for (const storedSessionId of runtimeIdByStoredSessionIdRef.current.keys()) {
-          if (!preserveStoredSessionIds?.has(storedSessionId)) {
+      invalidateRuntimeBindings: preserveTileIdentities => {
+        for (const [storedSessionId, runtimeId] of runtimeIdByStoredSessionIdRef.current) {
+          const bindingIdentity = tileIdentityByRuntimeId.get(runtimeId) ?? storedSessionId
+
+          if (!preserveTileIdentities?.has(bindingIdentity)) {
             runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
           }
         }
@@ -163,10 +209,11 @@ export function useSessionTileDelegate({
         markSessionRecentlyInterrupted(runtimeId)
 
         const storedSessionId = storedSessionIdForRuntime(runtimeId)
+        const owner = storedSessionId ? await ownerForStoredSession(storedSessionId) : undefined
 
         const routedRequest = storedSessionId
           ? <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) =>
-              requestForStoredSession<T>(storedSessionId, method, params ?? {}, timeoutMs)
+              requestForSessionProfile<T>(owner, requestGateway, method, params ?? {}, timeoutMs)
           : requestGateway
 
         await withSessionNotFoundResume(
@@ -174,6 +221,7 @@ export function useSessionTileDelegate({
           storedSessionId,
           liveId => routedRequest('session.interrupt', { session_id: liveId }),
           {
+            recoveryKey: storedSessionId ? coordinationIdentity(storedSessionId, owner) : undefined,
             requestGateway: routedRequest,
             onRecovered: recoveredId => {
               markSessionRecentlyInterrupted(recoveredId)
@@ -182,9 +230,13 @@ export function useSessionTileDelegate({
           }
         )
       },
-      resumeTile: async storedSessionId => {
+      resumeTile: async (storedSessionId, ownerGeneration, capturedOwnerRoute) => {
         const existing = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
         const cached = existing ? sessionStateByRuntimeIdRef.current.get(existing) : undefined
+
+        const capturedOwnerIdentity = capturedOwnerRoute
+          ? coordinationIdentity(storedSessionId, capturedOwnerRoute)
+          : null
 
         // Warm path: reuse a live binding — but only when it still carries a
         // transcript (or is mid-turn, where messages legitimately stream in).
@@ -192,7 +244,12 @@ export function useSessionTileDelegate({
         // transcript or a stale pre-reconnect survivor; reusing it painted the
         // post-sleep/wake tile permanently empty. Fall through to a real
         // resume instead — it's idempotent for a genuinely live session.
-        if (existing && cached?.storedSessionId === storedSessionId && (cached.busy || cached.messages.length > 0)) {
+        if (
+          existing &&
+          cached?.storedSessionId === storedSessionId &&
+          (cached.busy || cached.messages.length > 0) &&
+          (!capturedOwnerIdentity || ownerIdentityByRuntimeId.get(existing) === capturedOwnerIdentity)
+        ) {
           publishSessionState(existing, cached)
 
           return existing
@@ -203,7 +260,12 @@ export function useSessionTileDelegate({
         // reading messages) without a profile lets the gateway fall back to the
         // launch-profile DB and fork the conversation into the wrong profile —
         // the same cross-profile bleed the recovery resumes had (#67603).
-        const owner = await ownerForStoredSession(storedSessionId)
+        const owner = capturedOwnerRoute ?? (await ownerForStoredSession(storedSessionId))
+
+        const ownerIdentity = coordinationIdentity(storedSessionId, owner)
+
+        const readOnlyOwnerRoute =
+          typeof owner === 'string' ? { connectionId: 'local', profile: owner } : (owner ?? undefined)
 
         const restScope =
           owner && typeof owner === 'object'
@@ -222,7 +284,7 @@ export function useSessionTileDelegate({
           () => {
             assertSessionOwnerResolved(owner, { method: 'session.resume', sessionId: storedSessionId })
 
-            return singleFlightSessionResume(storedSessionId, () =>
+            return singleFlightSessionResume(ownerIdentity, () =>
               requestForSessionProfile<SessionResumeResponse>(owner, requestGateway, 'session.resume', {
                 session_id: storedSessionId,
                 cols: 96,
@@ -239,13 +301,14 @@ export function useSessionTileDelegate({
             }
 
             return stored
-          }
+          },
+          readOnlyOwnerRoute
         )
 
         const prefetch = await prefetchPromise
 
         if (outcome.mode === 'read-only') {
-          const readOnlyId = readOnlyRuntimeIdFor(storedSessionId)
+          const readOnlyId = readOnlyRuntimeIdFor(storedSessionId, readOnlyOwnerRoute)
 
           updateSessionState(
             readOnlyId,
@@ -275,6 +338,30 @@ export function useSessionTileDelegate({
           throw new Error('resume returned no session id')
         }
 
+        // The session.resume RPC may finish after the same durable tile was
+        // re-homed. Do not publish owner A into owner B's cache/binding.
+        if (
+          ownerGeneration !== undefined &&
+          (sessionTileOwnerGeneration(storedSessionId, capturedOwnerRoute) !== ownerGeneration ||
+            (capturedOwnerIdentity &&
+              (() => {
+                const currentOwner = sessionTileOwnerRoute(storedSessionId, capturedOwnerRoute)
+
+                return !currentOwner || coordinationIdentity(storedSessionId, currentOwner) !== capturedOwnerIdentity
+              })()))
+        ) {
+          return runtimeId
+        }
+
+        ownerIdentityByRuntimeId.set(runtimeId, ownerIdentity)
+        tileIdentityByRuntimeId.set(
+          runtimeId,
+          sessionTileIdentity(
+            storedSessionId,
+            typeof owner === 'string' ? { connectionId: 'local', profile: owner } : (owner ?? undefined)
+          )
+        )
+
         const info = resumed?.info
 
         updateSessionState(
@@ -296,7 +383,7 @@ export function useSessionTileDelegate({
 
         return runtimeId
       },
-      submitToSession: async (runtimeId, text) => {
+      submitToSession: async (runtimeId, text, capturedOwnerRoute) => {
         // A read-only stored-transcript tile has no live runtime to submit
         // into (#94724). Refuse with the explanation instead of minting a
         // misrouted prompt on a backend that never owned the session.
@@ -307,17 +394,26 @@ export function useSessionTileDelegate({
         }
 
         const storedSessionId = storedSessionIdForRuntime(runtimeId)
+        // Quick Entry captures the exact owner before its asynchronous resume.
+        // Prefer that authority over raw-id discovery: duplicate stored ids can
+        // otherwise resolve to the first same-named row and submit/recover on a
+        // different backend. Ownerless tile callers retain the legacy ladder.
+        const owner = capturedOwnerRoute ?? (storedSessionId ? await ownerForStoredSession(storedSessionId) : undefined)
 
         const routedRequest = storedSessionId
           ? <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) =>
-              requestForStoredSession<T>(storedSessionId, method, params ?? {}, timeoutMs)
+              requestForSessionProfile<T>(owner, requestGateway, method, params ?? {}, timeoutMs)
           : requestGateway
 
         await withSessionNotFoundResume(
           runtimeId,
           storedSessionId,
           liveId => routedRequest('prompt.submit', { session_id: liveId, text }, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS),
-          { requestGateway: routedRequest, onRecovered: rebindTileRuntime(runtimeId) }
+          {
+            recoveryKey: storedSessionId ? coordinationIdentity(storedSessionId, owner) : undefined,
+            requestGateway: routedRequest,
+            onRecovered: rebindTileRuntime(runtimeId)
+          }
         )
       },
       updateSession: (runtimeId, updater) => updateSessionState(runtimeId, updater)

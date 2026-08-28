@@ -18,6 +18,11 @@ import {
   mainComposerScope,
   terminalContextBlocksFromDraft
 } from '@/store/composer'
+import {
+  decodeComposerStorageScopeKey,
+  encodeComposerStorageScopeKey,
+  normalizeComposerStorageOwner
+} from '@/store/composer-storage-scope'
 import { $hudMode } from '@/store/hud'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
@@ -31,7 +36,8 @@ import {
   setMessages,
   touchSessionActivity
 } from '@/store/session'
-import { $sessionStates } from '@/store/session-states'
+import { requestForSessionProfile, type SessionOwnerRoute } from '@/store/session-request-router'
+import { $sessionStates, runtimeIdForExactSessionTile } from '@/store/session-states'
 
 import type { ClientSessionState } from '../../../types'
 import { sessionContextDrift } from '../session-context-drift'
@@ -41,6 +47,8 @@ import { finalizeInterruptedMessages } from './rewind'
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 import {
   acquireSubmitInFlight,
+  type ComposerSessionCreatedForSend,
+  type CreatedBackendSessionForSend,
   type GatewayRequest,
   inlineErrorMessage,
   isProviderSetupError,
@@ -57,19 +65,34 @@ interface SubmitPromptDeps {
   activeSessionIdRef: MutableRefObject<string | null>
   busyRef: MutableRefObject<boolean>
   copy: Translations['desktop']
-  createBackendSessionForSend: (preview?: string | null) => Promise<string | null>
+  createBackendSessionForSend: (
+    preview?: string | null,
+    onCreated?: (created: CreatedBackendSessionForSend) => void
+  ) => Promise<string | null>
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
   onRuntimeRecovered?: (runtimeId: string) => void
+  onSessionCreatedForSend?: (created: ComposerSessionCreatedForSend) => void
   requestGateway: GatewayRequest
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
-  resumeStoredSession: (storedSessionId: string) => Promise<void> | void
+  resumeStoredSession: (
+    storedSessionId: string,
+    replaceRoute?: boolean,
+    capturedOwner?: SessionOwnerRoute
+  ) => Promise<void> | void
   selectedStoredSessionIdRef: MutableRefObject<string | null>
   syncAttachmentsForSubmit: (
     sessionId: string,
     attachments: ComposerAttachment[],
-    options?: { updateComposerAttachments?: boolean }
+    options?: {
+      onSessionRecovered?: (sessionId: string) => void
+      recoveryKey?: string
+      remote?: boolean
+      requestGateway?: GatewayRequest
+      storedSessionId?: null | string
+      updateComposerAttachments?: boolean
+    }
   ) => Promise<{ attachments: ComposerAttachment[]; sessionId: string }>
   updateSessionState: (
     sessionId: string,
@@ -109,6 +132,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     getRuntimeIdForStoredSession,
     getRouteToken,
     onRuntimeRecovered,
+    onSessionCreatedForSend,
     requestGateway,
     runtimeIdByStoredSessionIdRef,
     resumeStoredSession,
@@ -210,11 +234,19 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // to another chat.
       let targetStoredSessionId = options?.storedSessionId ?? selectedStoredSessionIdRef.current
 
+      const submittedStorageScopeKey = options?.composerStorageScope
+
+      const submittedStorageScope = submittedStorageScopeKey
+        ? decodeComposerStorageScopeKey(submittedStorageScopeKey)
+        : null
+
+      const submittedOwnerRoute = submittedStorageScope?.format === 'canonical' ? submittedStorageScope.owner : undefined
+
       // A read-only stored-transcript open (#94724: owner unresolvable under
       // registry topology) has no routable live runtime — refuse the send
       // with the explanation rather than minting a prompt on a backend that
       // never owned the session.
-      if (isStoredTranscriptReadOnly(targetStoredSessionId)) {
+      if (isStoredTranscriptReadOnly(targetStoredSessionId, submittedOwnerRoute)) {
         notify({ kind: 'info', message: copy.readOnlyTranscriptSendBlocked })
 
         return false
@@ -262,10 +294,25 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         options.storedSessionId &&
         options.storedSessionId !== options.sessionId
       ) {
-        const boundRuntimeId = getRuntimeIdForStoredSession(options.storedSessionId)
+        if (submittedStorageScope?.format === 'canonical') {
+          // Canonical scope is owner-qualified; the bare stored-id cache is
+          // not. Trust the explicit tile runtime unless that exact owner's tile
+          // has a different live binding. Missing/unbound is unknown, not a
+          // mismatch, and must not retarget an owner-B kickoff onto owner A.
+          const exactRuntimeId = runtimeIdForExactSessionTile(
+            options.storedSessionId,
+            submittedStorageScope.owner
+          )
 
-        if (boundRuntimeId !== options.sessionId) {
-          sessionId = boundRuntimeId
+          if (exactRuntimeId && exactRuntimeId !== options.sessionId) {
+            sessionId = exactRuntimeId
+          }
+        } else {
+          const boundRuntimeId = getRuntimeIdForStoredSession(options.storedSessionId)
+
+          if (boundRuntimeId !== options.sessionId) {
+            sessionId = boundRuntimeId
+          }
         }
       }
 
@@ -277,6 +324,18 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       const startingActiveSessionId = activeSessionIdRef.current
       const selectedStoredSessionId = selectedStoredSessionIdRef.current
       const routedStoredSessionId = getRoutedStoredSessionId()
+
+      const submittedOwner = submittedStorageScope?.format === 'canonical' ? submittedStorageScope.owner : undefined
+
+      const requestTargetGateway: GatewayRequest = submittedOwner
+        ? (method, params = {}, timeoutMs) =>
+            requestForSessionProfile(submittedOwner, requestGateway, method, params, timeoutMs)
+        : requestGateway
+
+      const recoveryKeyFor = (storedSessionId: null | string | undefined): string | undefined =>
+        submittedStorageScope?.format === 'canonical' && submittedStorageScopeKey
+          ? submittedStorageScopeKey
+          : storedSessionId || undefined
 
       const routedRuntimeId = routedStoredSessionId ? getRuntimeIdForStoredSession(routedStoredSessionId) : null
 
@@ -299,6 +358,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       let startingStoredSessionId = routedSessionNeedsResume
         ? routedStoredSessionId
         : (selectedStoredSessionId ?? routedStoredSessionId)
+
+      const startedAsNewChat = startingStoredSessionId === null
 
       // Selection publishes independently from the durable route. Keep its
       // entry snapshot as the drift baseline instead of rewriting history to
@@ -333,7 +394,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               // into the same lineage-root domain before comparing, or every
               // submit into a session that has ever compressed would
               // false-positive-abort.
-              submitTargetComposerScope: resolveComposerSessionKey(startingStoredSessionId, $sessions.get())
+              submitTargetComposerScope: resolveComposerSessionKey(
+                startingStoredSessionId,
+                $sessions.get(),
+                submittedStorageScope?.owner
+              )
             })
           : null
 
@@ -343,7 +408,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // stalled turn can't stack the same prompt into multiple real turns. The
       // foreground ChatBar and background drainers can briefly overlap during a
       // session switch; this per-session lock makes that safe.
-      const submitLockKey = targetStoredSessionId || sessionId || startingActiveSessionId || '__pending_new__'
+      const submitLockKey =
+        submittedStorageScope?.format === 'canonical' && submittedStorageScopeKey
+          ? submittedStorageScopeKey
+          : targetStoredSessionId || sessionId || startingActiveSessionId || '__pending_new__'
 
       if (!acquireSubmitInFlight(submitLockKey)) {
         return false
@@ -545,7 +613,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // cross-wired. Run the full profile-aware resume path. Creating here
         // would fork a contextless chat against whichever profile is active.
         try {
-          await resumeStoredSession(routedStoredSessionId)
+          if (submittedOwner) {
+            await resumeStoredSession(routedStoredSessionId, false, submittedOwner)
+          } else {
+            await resumeStoredSession(routedStoredSessionId)
+          }
         } catch {
           return abortForSessionSwitch(null)
         }
@@ -561,7 +633,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           const publishedRuntimeId = getRuntimeIdForStoredSession(routedStoredSessionId)
 
           if (publishedRuntimeId) {
-            registerRecoveredRuntime(routedStoredSessionId, publishedRuntimeId)
+            registerRecoveredRuntime(recoveryKeyFor(routedStoredSessionId) ?? routedStoredSessionId, publishedRuntimeId)
           }
 
           return abortForSessionSwitch(null)
@@ -596,14 +668,15 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           // profile is live would fork the conversation into the wrong DB (#67603).
           // A runtime a previous drift-aborted recovery already minted for this
           // exact stored session is reused instead of resuming again.
-          const cachedRuntimeId = takeRecoveredRuntime(targetStoredSessionId)
+          const recoveryKey = recoveryKeyFor(targetStoredSessionId) ?? targetStoredSessionId
+          const cachedRuntimeId = takeRecoveredRuntime(recoveryKey)
 
           const resumed = cachedRuntimeId
             ? { session_id: cachedRuntimeId }
-            : await singleFlightSessionResume(targetStoredSessionId, async () => {
-                const resumeProfile = await resolveSessionProfile(targetStoredSessionId)
+            : await singleFlightSessionResume(recoveryKey, async () => {
+                const resumeProfile = submittedOwner?.profile ?? (await resolveSessionProfile(targetStoredSessionId))
 
-                return requestGateway<{ session_id: string }>('session.resume', {
+                return requestTargetGateway<{ session_id: string }>('session.resume', {
                   session_id: targetStoredSessionId,
                   source: 'desktop',
                   omit_messages: true,
@@ -619,7 +692,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // Keep the freshly-bound runtime findable for the next action on
             // this stored session instead of stranding it for the reaper.
             if (resumed?.session_id) {
-              registerRecoveredRuntime(targetStoredSessionId, resumed.session_id)
+              registerRecoveredRuntime(recoveryKey, resumed.session_id)
             }
 
             return abortForSessionSwitch(sessionId)
@@ -657,8 +730,37 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       }
 
       if (!sessionId) {
+        const createdSessionRef: { current: CreatedBackendSessionForSend | null } = { current: null }
+        let createdHandoffInvalid = false
+
         try {
-          sessionId = await createBackendSessionForSend(bubbleText)
+          sessionId = await createBackendSessionForSend(bubbleText, created => {
+            createdSessionRef.current = created
+
+            if (startedAsNewChat && submittedStorageScopeKey && submittedStorageScope) {
+              const createdOwner = normalizeComposerStorageOwner(created.owner ?? submittedStorageScope.owner)
+              const createdStoredSessionId = created.storedSessionId
+
+              if (
+                !createdStoredSessionId ||
+                submittedStorageScope.format !== 'canonical' ||
+                submittedStorageScope.storedSessionId !== null ||
+                createdOwner.connectionId !== submittedStorageScope.owner.connectionId ||
+                createdOwner.profile !== submittedStorageScope.owner.profile
+              ) {
+                createdHandoffInvalid = true
+
+                return
+              }
+
+              onSessionCreatedForSend?.({
+                fromScopeKey: submittedStorageScopeKey,
+                runtimeSessionId: created.runtimeSessionId,
+                storedSessionId: createdStoredSessionId,
+                toScopeKey: encodeComposerStorageScopeKey(createdOwner, createdStoredSessionId)
+              })
+            }
+          })
         } catch (err) {
           dropOptimistic(null)
           releaseBusy()
@@ -692,22 +794,27 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           return false
         }
 
-        // A successful create re-homes selection + route to the chat it just
-        // minted, so the pre-create baseline can't tell our own re-home from
-        // a user switch (judging it drift aborted EVERY first send of a new
-        // chat: no prompt.submit, no DB row, a stranded route that 404s
-        // "Session not found"). The drift signal for this window is the
-        // active ref instead: every switch path re-nulls or retargets it
-        // synchronously, so it only still equals the id create returned when
-        // nobody re-homed since.
-        if (activeSessionIdRef.current !== sessionId) {
+        const createdSession = createdSessionRef.current
+
+        if (!createdSession || createdSession.runtimeSessionId !== sessionId) {
+          return abortForSessionSwitch(sessionId)
+        }
+
+        if (createdHandoffInvalid) {
+          return abortForSessionSwitch(sessionId)
+        }
+
+        // Selection is the durable identity and cannot be spoofed by a reused
+        // runtime string. Background runtime events may retarget activeSessionId
+        // without a user switch, so validate the created stored id directly.
+        if (selectedStoredSessionIdRef.current !== createdSession.storedSessionId) {
           return abortForSessionSwitch(sessionId)
         }
 
         // Re-pin the baseline to the created chat for the rest of the
         // pipeline; the closures (seedOptimistic et al) see the new value.
-        startingStoredSessionId = selectedStoredSessionIdRef.current
-        startingSelectedStoredSessionId = selectedStoredSessionIdRef.current
+        startingStoredSessionId = createdSession.storedSessionId
+        startingSelectedStoredSessionId = createdSession.storedSessionId
         startingRouteToken = getRouteToken()
         // The target too: it was captured BEFORE the create (null for a fresh
         // draft) and seedOptimistic hands it to updateSessionState as the
@@ -717,7 +824,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // translate the runtime id to the stored id, never saw the session's
         // tile route / owner hint / row, probed REST by a runtime id, and fell
         // to the ambient socket — the fresh-chat owner loss behind #94071.
-        targetStoredSessionId = selectedStoredSessionIdRef.current
+        targetStoredSessionId = createdSession.storedSessionId
 
         seedOptimistic(sessionId)
       }
@@ -728,6 +835,18 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // plain text survived sleep/wake but images reported "session not
         // found". The attach path recovers and reports the live id back here.
         const attachResult = await syncAttachmentsForSubmit(sessionId, attachments, {
+          onSessionRecovered: recoveredId => {
+            if (onRuntimeRecovered) {
+              onRuntimeRecovered(recoveredId)
+            } else if (targetIsCurrentView()) {
+              activeSessionIdRef.current = recoveredId
+              setActiveSessionId(recoveredId)
+            }
+          },
+          recoveryKey: recoveryKeyFor(targetStoredSessionId),
+          remote: submittedOwner ? submittedOwner.connectionId !== 'local' : undefined,
+          requestGateway: requestTargetGateway,
+          storedSessionId: targetStoredSessionId,
           updateComposerAttachments: usingComposerAttachments
         })
 
@@ -787,10 +906,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             recoverStoredSessionId,
             liveId =>
               withSessionBusyRetry(() =>
-                requestGateway('prompt.submit', submitParams(liveId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                requestTargetGateway('prompt.submit', submitParams(liveId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
               ),
             {
-              requestGateway,
+              requestGateway: requestTargetGateway,
+              recoveryKey: recoveryKeyFor(recoverStoredSessionId),
               driftReason: sessionDriftReason,
               onRecovered: recoveredId => {
                 if (onRuntimeRecovered) {
@@ -904,6 +1024,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       getRuntimeIdForStoredSession,
       getRouteToken,
       onRuntimeRecovered,
+      onSessionCreatedForSend,
       requestGateway,
       runtimeIdByStoredSessionIdRef,
       resumeStoredSession,

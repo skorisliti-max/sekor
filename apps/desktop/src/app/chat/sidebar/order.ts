@@ -1,4 +1,6 @@
 import type { SidebarListRow } from '@/lib/session-date-groups'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
+import type { SessionInfo } from '@/types/hermes'
 
 /**
  * Fold ids absent from the persisted order back in, on the side they belong.
@@ -120,7 +122,31 @@ export function orderByIds<T>(items: T[], getId: (item: T) => string, orderIds: 
  * this on their own lane so a sort key reaches rows the flat list never renders.
  */
 export function rankSessions<T extends { id: string }>(sessions: T[], rankIds?: string[]): T[] {
-  return rankIds?.length ? orderByIds(sessions, session => session.id, rankIds) : sessions
+  if (!rankIds?.length) {
+    return sessions
+  }
+
+  const identityBySession = new Map(sessions.map(session => [session, sessionRowIdentity(session as unknown as SessionInfo)]))
+  const identities = new Set(identityBySession.values())
+  const byRawId = new Map<string, string[]>()
+
+  for (const session of sessions) {
+    const ids = byRawId.get(session.id) ?? []
+    ids.push(identityBySession.get(session)!)
+    byRawId.set(session.id, ids)
+  }
+
+  const normalizedRankIds = rankIds.map(id => {
+    if (identities.has(id)) {
+      return id
+    }
+
+    const matches = byRawId.get(id)
+
+    return matches?.length === 1 ? matches[0] : id
+  })
+
+  return orderByIds(sessions, session => identityBySession.get(session)!, normalizedRankIds)
 }
 
 /** Reconcile a persisted order against the live id set. */
@@ -171,7 +197,7 @@ export function orderRowsWithinGroups(rows: SidebarListRow[], orderIds: string[]
   // (and every divider) exactly where it is.
   const flushGroup = () => {
     const ranked = cluster
-      .map((rows_, index) => ({ index, rank: rank.get(clusterId(rows_)) }))
+      .map((rows_, index) => ({ index, rank: clusterRank(rows_, rank) }))
       .filter((entry): entry is { index: number; rank: number } => entry.rank !== undefined)
 
     const slots = ranked.map(entry => entry.index)
@@ -215,14 +241,28 @@ export function orderRowsWithinGroups(rows: SidebarListRow[], orderIds: string[]
   return reordered ? out : rows
 }
 
-/** A cluster's identity: its root row's session id. */
+/** A cluster's identity: its owner-qualified, lineage-stable root row. */
 function clusterId(rows: SidebarListRow[]): string {
   const root = rows[0]
 
-  return root.kind === 'session' ? root.entry.session.id : ''
+  return root.kind === 'session' ? sessionRowIdentity(root.entry.session) : ''
+}
+
+function clusterRank(rows: SidebarListRow[], rank: ReadonlyMap<string, number>): number | undefined {
+  const root = rows[0]
+
+  if (root.kind !== 'session') {
+    return undefined
+  }
+
+  // Bare ids are a persisted pre-owner-identity format. They remain readable
+  // until the next reorder writes qualified ids.
+  return rank.get(clusterId(rows)) ?? rank.get(root.entry.session.id)
 }
 
 /** The reorderable ids of a rendered row list: root sessions, in render order. */
 export function reorderableRowIds(rows: SidebarListRow[]): string[] {
-  return rows.flatMap(row => (row.kind === 'session' && !row.entry.branchStem ? [row.entry.session.id] : []))
+  return rows.flatMap(row =>
+    row.kind === 'session' && !row.entry.branchStem ? [sessionRowIdentity(row.entry.session)] : []
+  )
 }

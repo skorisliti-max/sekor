@@ -9,6 +9,7 @@ import type {
   PetOverlayStatePayload
 } from './store/pet-overlay'
 import type { QuickEntryStatePush, QuickEntryStatus, QuickEntrySubmitPayload } from './store/quick-entry'
+import type { SessionOwnerRoute } from './store/session-request-router'
 
 export {}
 
@@ -52,7 +53,10 @@ declare global {
       // with an error code when the sessionId is empty/invalid. `watch` opens
       // a spectator window (lazy resume — no agent build) for live-streaming
       // a running subagent's session.
-      openSessionWindow: (sessionId: string, opts?: { watch?: boolean }) => Promise<{ ok: boolean; error?: string }>
+      openSessionWindow: (
+        sessionId: string,
+        opts?: { ownerRoute?: SessionOwnerRoute; watch?: boolean }
+      ) => Promise<{ ok: boolean; error?: string }>
       // Resume this session in the user's own terminal emulator (`hermes --tui
       // --resume <id>`) — the external terminal, not the in-app pane.
       openSessionInTerminal: (
@@ -91,6 +95,17 @@ declare global {
         onState: (callback: (payload: PetOverlayStatePayload) => void) => () => void
         onControl: (callback: (payload: PetOverlayControl) => void) => () => void
       }
+      composerPersistence?: {
+        mutate: (request: unknown) => unknown
+      }
+      composerQueueDrain?: {
+        begin: (request: { entryId: string; scopeKey: string }) => number | null
+        excluded: (request: { entryId: string; scopeKey: string }) => boolean
+        handoff: (request: { fromScopeKey: string; toScopeKey: string; transactionId?: string }) => number
+        rollbackHandoff?: (transactionId: string) => number
+        finalizeHandoff?: (transactionId: string) => boolean
+        finish: (token: number) => null | string
+      }
       // HUD mode: the chrome-free floating chat. A FULL app renderer with its
       // own gateway (like an instance window), sized and skinned as a floating
       // bar — so it mounts the real composer rather than a lookalike. Main
@@ -103,7 +118,12 @@ declare global {
           nativeDrag: boolean
           workspaceTransfer: boolean
         }
-        open: (request?: { sessionId?: null | string; profile?: null | string }) => Promise<{ ok: boolean }>
+        open: (request?: {
+          newChatGeneration?: number | string
+          ownerRoute?: SessionOwnerRoute
+          sessionId?: null | string
+          profile?: null | string
+        }) => Promise<{ ok: boolean }>
         close: () => Promise<{ ok: boolean }>
         setIgnoreMouse: (ignore: boolean) => void
         moveBy: (delta: { x: number; y: number; width: number; height: number }) => void
@@ -111,9 +131,22 @@ declare global {
         setBounds: (bounds: { x: number; y: number; width: number; height: number }) => void
         resetLayout: () => Promise<{ ok: boolean }>
         setFrost: (showing: boolean) => Promise<{ ok: boolean }>
-        setSession: (sessionId: null | string) => void
-        onGoto: (callback: (sessionId: string) => void) => () => void
-        onChanged: (callback: (state: { open: boolean; sessionId: null | string }) => void) => () => void
+        setSession: (state: {
+          newChatGeneration: number | string | null
+          ownerRoute: SessionOwnerRoute | null
+          sessionId: null | string
+        }) => void
+        onGoto: (
+          callback: (target: { ownerRoute: SessionOwnerRoute | null; sessionId: string } | string) => void
+        ) => () => void
+        onChanged: (
+          callback: (state: {
+            newChatGeneration: number | string | null
+            open: boolean
+            ownerRoute: SessionOwnerRoute | null
+            sessionId: null | string
+          }) => void
+        ) => () => void
         onCursor: (callback: (point: { x: number; y: number } | null) => void) => () => void
         onGameOverlay: (callback: (state: { active: boolean; app: string }) => void) => () => void
       }

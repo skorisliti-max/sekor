@@ -1,4 +1,5 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { type PropsWithChildren, StrictMode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { BargeMonitorCallbacks } from '@/lib/voice-barge-in'
@@ -25,12 +26,23 @@ vi.mock('@/lib/voice-barge-in', () => ({
 }))
 
 const markVoicePlaybackInterrupted = vi.fn()
+
+const startSpeechStreamMock = vi.hoisted(() =>
+  vi.fn<
+    (options: {
+      isCurrent?: () => boolean
+      ownerRoute?: { connectionId: string; profile: string }
+      source: string
+    }) => Promise<null>
+  >(async () => null)
+)
+
 const stopVoicePlayback = vi.fn()
 
 vi.mock('@/lib/voice-playback', () => ({
   markVoicePlaybackInterrupted: () => markVoicePlaybackInterrupted(),
   playSpeechText: vi.fn(async () => true),
-  startSpeechStream: vi.fn(async () => null),
+  startSpeechStream: startSpeechStreamMock,
   stopVoicePlayback: () => stopVoicePlayback()
 }))
 
@@ -75,7 +87,15 @@ interface HookProps {
   busy: boolean
 }
 
-function renderConversation(overrides: { onInterrupt?: () => void; transcript?: string } = {}) {
+function renderConversation(
+  overrides: {
+    onInterrupt?: () => void
+    ownerRoute?: { connectionId: string; profile: string }
+    pendingResponse?: () => null | { id: string; pending: boolean; text: string }
+    strict?: boolean
+    transcript?: string
+  } = {}
+) {
   const onInterrupt = overrides.onInterrupt ?? vi.fn()
 
   // Mirrors the real app: submitting a turn makes the agent busy.
@@ -95,6 +115,8 @@ function renderConversation(overrides: { onInterrupt?: () => void; transcript?: 
     transcriptions++ === 0 ? 'kick off the task' : (overrides.transcript ?? 'and another thing')
   )
 
+  const StrictWrapper = ({ children }: PropsWithChildren) => <StrictMode>{children}</StrictMode>
+
   const hook = renderHook(
     ({ busy }: HookProps) =>
       useVoiceConversation({
@@ -105,9 +127,10 @@ function renderConversation(overrides: { onInterrupt?: () => void; transcript?: 
         onStopWord,
         onSubmit,
         onTranscribeAudio,
-        pendingResponse: () => null
+        ownerRoute: overrides.ownerRoute,
+        pendingResponse: overrides.pendingResponse ?? (() => null)
       }),
-    { initialProps: { busy: false } }
+    { initialProps: { busy: false }, wrapper: overrides.strict ? StrictWrapper : undefined }
   )
 
   onBusyChange.current = busy => hook.rerender({ busy })
@@ -262,5 +285,102 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     hook.rerender({ busy: true })
 
     expect(monitorCalls.length).toBe(armed)
+  })
+
+  it('stops the active barge monitor when muted', async () => {
+    const { hook } = renderConversation()
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    await enterThinking(hook)
+    await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
+
+    act(() => hook.result.current.toggleMute())
+
+    expect(hook.result.current.muted).toBe(true)
+    expect(stopMonitor).toHaveBeenCalled()
+  })
+
+  it('runs mute lifecycle teardown once when React replays state calculations', async () => {
+    const { hook } = renderConversation({ strict: true })
+
+    await enterThinking(hook)
+    await waitFor(() => expect(monitorCalls.length).toBeGreaterThan(0))
+    micHandle.cancel.mockClear()
+    stopMonitor.mockClear()
+
+    act(() => hook.result.current.toggleMute())
+
+    expect(hook.result.current.muted).toBe(true)
+    expect(micHandle.cancel).toHaveBeenCalledOnce()
+    expect(stopMonitor).toHaveBeenCalledOnce()
+  })
+
+  it('allows the next listening turn to close after muting a pending close', async () => {
+    let settleFirstStop: ((recording: MicRecording | null) => void) | undefined
+
+    const firstStop = new Promise<MicRecording | null>(resolve => {
+      settleFirstStop = resolve
+    })
+
+    const { hook } = renderConversation()
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    micHandle.stop.mockReturnValueOnce(firstStop).mockResolvedValueOnce(null)
+
+    act(() => hook.result.current.stopTurn())
+    await waitFor(() => expect(hook.result.current.status).toBe('transcribing'))
+    act(() => hook.result.current.toggleMute())
+    await act(async () => settleFirstStop?.(null))
+    act(() => hook.result.current.toggleMute())
+    await waitFor(() => expect(hook.result.current.status).toBe('listening'))
+
+    act(() => hook.result.current.stopTurn())
+    await waitFor(() => expect(micHandle.stop).toHaveBeenCalledTimes(2))
+  })
+
+  it('stops stale read-aloud before opening a voice conversation', async () => {
+    const { hook } = renderConversation()
+
+    stopVoicePlayback.mockClear()
+    await act(async () => hook.result.current.start())
+
+    expect(stopVoicePlayback).toHaveBeenCalledOnce()
+  })
+
+  it('binds live reply playback to the exact session owner', async () => {
+    let response: null | { id: string; pending: boolean; text: string } = null
+    const ownerRoute = { connectionId: 'tile-source', profile: 'tile-profile' }
+    const { hook } = renderConversation({ ownerRoute, pendingResponse: () => response })
+
+    await enterThinking(hook)
+    response = { id: 'owned-response', pending: true, text: 'hello' }
+    hook.rerender({ busy: true })
+
+    await waitFor(() => expect(startSpeechStreamMock).toHaveBeenCalled())
+
+    expect(startSpeechStreamMock).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerRoute, source: 'voice-conversation' })
+    )
+  })
+
+  it('keeps in-flight speech setup valid while mute tears down capture', async () => {
+    let response: null | { id: string; pending: boolean; text: string } = null
+    const { hook } = renderConversation({ pendingResponse: () => response })
+
+    await enterThinking(hook)
+    response = { id: 'reused-response', pending: true, text: 'hello' }
+    hook.rerender({ busy: true })
+    await waitFor(() => expect(startSpeechStreamMock).toHaveBeenCalled())
+
+    const isCurrent = startSpeechStreamMock.mock.calls.at(-1)?.[0]?.isCurrent
+
+    expect(isCurrent?.()).toBe(true)
+    act(() => hook.result.current.toggleMute())
+    expect(isCurrent?.()).toBe(true)
+    expect(stopMonitor).toHaveBeenCalled()
   })
 })

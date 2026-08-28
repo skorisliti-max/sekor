@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const focusOpenSession = vi.fn()
 const openSessionTile = vi.fn()
 const reuseBlankDraftTile = vi.fn()
-const setSessionTileWorkspaceScope = vi.fn()
 const openSessionInNewWindow = vi.fn()
 const canOpenSessionWindow = vi.fn(() => true)
 const workspaceIsPageGet = vi.fn(() => false)
@@ -13,8 +12,7 @@ vi.mock('@/store/session-states', () => ({
     !focused || (focused === 'main' && workspaceIsPage),
   focusOpenSession: (...args: unknown[]) => focusOpenSession(...args),
   openSessionTile: (...args: unknown[]) => openSessionTile(...args),
-  reuseBlankDraftTile: (...args: unknown[]) => reuseBlankDraftTile(...args),
-  setSessionTileWorkspaceScope: (...args: unknown[]) => setSessionTileWorkspaceScope(...args)
+  reuseBlankDraftTile: (...args: unknown[]) => reuseBlankDraftTile(...args)
 }))
 
 vi.mock('@/store/windows', () => ({
@@ -27,9 +25,22 @@ vi.mock('./routes', () => ({
   sessionRoute: (id: string) => `/c/${encodeURIComponent(id)}`
 }))
 
-import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
+import {
+  $activeSessionId,
+  $primarySessionOwnerIntent,
+  $selectedStoredSessionId,
+  $sessions,
+  $unreadFinishedSessionIds,
+  setSessions
+} from '@/store/session'
+import type { SessionInfo } from '@/types/hermes'
+
+import { makeSessionInfo } from '../test/session-info'
 
 import { mainChatOccupied, openSession, openSessionIntentFromModifiers } from './open-session'
+
+const session = (over: Partial<SessionInfo>): SessionInfo => makeSessionInfo({ id: 'live', ...over })
 
 /**
  * The question behind both the sidebar "+" and a palette open: is there a
@@ -91,9 +102,11 @@ describe('openSession', () => {
     canOpenSessionWindow.mockReturnValue(true)
     workspaceIsPageGet.mockReturnValue(false)
     reuseBlankDraftTile.mockReset()
-    setSessionTileWorkspaceScope.mockReset()
     $activeSessionId.set(null)
+    $primarySessionOwnerIntent.set(null)
     $selectedStoredSessionId.set(null)
+    $sessions.set([])
+    $unreadFinishedSessionIds.set([])
   })
 
   it('in-place focuses an existing tile and does not navigate', () => {
@@ -102,6 +115,20 @@ describe('openSession', () => {
     expect(focusOpenSession).toHaveBeenCalledWith('s1', { workspaceMode: 'sessions' })
     expect(navigate).not.toHaveBeenCalled()
     expect(openSessionTile).not.toHaveBeenCalled()
+  })
+
+  it('marks only the exact owner read before an existing-tile focus short-circuit', () => {
+    const ownerA = session({ connection_id: 'source-a', id: 'shared', profile: 'worker' })
+    const ownerB = session({ connection_id: 'source-b', id: 'shared', profile: 'worker' })
+    const ownerRouteB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    setSessions([ownerA, ownerB])
+    $unreadFinishedSessionIds.set([sessionRowIdentity(ownerA), sessionRowIdentity(ownerB)])
+    focusOpenSession.mockReturnValue('tile')
+
+    openSession('shared', navigate, 'in-place', { ownerRoute: ownerRouteB, workspaceMode: 'sessions' })
+
+    expect($unreadFinishedSessionIds.get()).toEqual([sessionRowIdentity(ownerA)])
   })
 
   it('in-place focuses main when already selected and not on a page', () => {
@@ -121,6 +148,15 @@ describe('openSession', () => {
     focusOpenSession.mockReturnValue(null)
     openSession('s1', navigate)
     expect(navigate).toHaveBeenCalledWith('/c/s1')
+  })
+
+  it('publishes the exact owner when an in-place open routes into main', () => {
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'profile-b' }
+
+    focusOpenSession.mockReturnValue(null)
+    openSession('shared-id', navigate, 'in-place', { ownerRoute, workspaceMode: 'sessions' })
+
+    expect($primarySessionOwnerIntent.get()).toEqual({ ownerRoute, storedSessionId: 'shared-id' })
   })
 
   it('main routes to the workspace even when the session is already open as a tile', () => {
@@ -152,7 +188,6 @@ describe('openSession', () => {
 
     openSession('s1', navigate, 'tab', scope)
 
-    expect(setSessionTileWorkspaceScope).toHaveBeenCalledWith('s1', scope)
     expect(focusOpenSession).toHaveBeenCalledWith('s1', scope)
     expect(openSessionTile).toHaveBeenCalledWith('s1', 'center', undefined, undefined, scope)
   })
@@ -210,6 +245,19 @@ describe('openSession', () => {
     openSession('s1', navigate, 'window')
     expect(openSessionInNewWindow).toHaveBeenCalledWith('s1')
     expect(openSessionTile).not.toHaveBeenCalled()
+  })
+
+  it('window carries the exact session owner into the pop-out', () => {
+    const ownerRoute = {
+      connectionId: 'source-b',
+      mode: 'remote' as const,
+      profile: 'profile-b',
+      targetProfile: 'backend-b'
+    }
+
+    openSession('shared-id', navigate, 'window', { ownerRoute, workspaceMode: 'sessions' })
+
+    expect(openSessionInNewWindow).toHaveBeenCalledWith('shared-id', { ownerRoute })
   })
 
   it('window falls back to a tab when pop-out is unavailable', () => {

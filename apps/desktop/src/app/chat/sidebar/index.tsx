@@ -27,6 +27,7 @@ import { searchSessions, type SessionInfo, type SessionSearchResult } from '@/he
 import { useI18n } from '@/i18n'
 import { comboTokens } from '@/lib/keybinds/combo'
 import { resolveProfileColor } from '@/lib/profile-color'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
 import { sessionMatchesSearch } from '@/lib/session-search'
 import { normalizeSessionSource, sessionSourceLabel } from '@/lib/session-source'
 import { cn } from '@/lib/utils'
@@ -127,7 +128,13 @@ import {
 } from '@/store/session'
 import { $sessionDotStateById, sessionStatusBucket } from '@/store/session-dot-state'
 import { $unconfirmedPinWrites } from '@/store/session-pin-sync'
-import { $focusedStoredSessionId, $workingSessionIds, type SplitDir } from '@/store/session-states'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
+import {
+  $focusedSessionRowIdentity,
+  $focusedStoredSessionId,
+  $workingSessionIds,
+  type SplitDir
+} from '@/store/session-states'
 import { ackAllSessionsRead } from '@/store/session-unread'
 import { markSessionUnread } from '@/store/session-unread-remote'
 import { $archivedSessions, loadArchivedSessions } from '@/store/sidebar-archive'
@@ -143,6 +150,7 @@ import {
   SKILLS_ROUTE
 } from '../../routes'
 import type { SidebarNavItem } from '../../types'
+import { sessionRowForOwner } from '../session-row-owner'
 
 import { SidebarCronJobsSection } from './cron-jobs-section'
 import { SidebarFilterMenu } from './filter-menu'
@@ -297,9 +305,9 @@ interface ChatSidebarProps extends React.ComponentProps<typeof Sidebar> {
   onLoadMoreSessions: () => Promise<void> | void
   onLoadMoreMessaging?: (platform: string) => Promise<void> | void
   onResumeSession: (sessionId: string, session?: SessionInfo) => void
-  onDeleteSession: (sessionId: string) => void
-  onArchiveSession: (sessionId: string) => void
-  onBranchSession: (sessionId: string) => void
+  onDeleteSession: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
+  onArchiveSession: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
+  onBranchSession: (sessionId: string, ownerRoute?: SessionOwnerRoute) => void
   onNewSessionInWorkspace: (path: null | string) => void
   /** Create a brand-new session and open it as a tile on `dir`. */
   onNewSessionSplit: (dir: SplitDir) => void
@@ -378,6 +386,7 @@ export function ChatSidebar({
   // The sidebar highlight tracks the FOCUSED session — the interacted tile's
   // tab, else the main selection — so it stays 1:1 with whatever tab is active.
   const selectedSessionId = useStore($focusedStoredSessionId)
+  const selectedSessionIdentity = useStore($focusedSessionRowIdentity)
   const sessions = useStore($sessions)
   const cronSessions = useStore($cronSessions)
   const cronJobs = useStore($cronJobs)
@@ -395,14 +404,20 @@ export function ChatSidebar({
   // Toggle the persisted read-state watermark from a row menu. The row's own
   // `unread` prop mirrors what the dot paints; flip it and let the backend
   // become the truth (optimistic update + rollback in markSessionUnread).
-  const toggleUnread = (storedId: string) => {
-    const row = $sessions.get().find(r => r.id === storedId)
+  const toggleUnread = (storedId: string, ownerRoute?: SessionOwnerRoute) => {
+    const row = ownerRoute
+      ? sessionRowForOwner($sessions.get(), storedId, ownerRoute)
+      : $sessions.get().find(r => r.id === storedId)
 
     if (!row) {
       return
     }
 
-    markSessionUnread(storedId, row.unread !== true).catch(err => notifyError(err, s.row.unreadFailed))
+    const write = ownerRoute
+      ? markSessionUnread(storedId, row.unread !== true, ownerRoute)
+      : markSessionUnread(storedId, row.unread !== true)
+
+    write.catch(err => notifyError(err, s.row.unreadFailed))
   }
 
   // Only surface the profile switcher when more than one profile exists, so
@@ -471,6 +486,7 @@ export function ChatSidebar({
   }, [])
 
   const activeSidebarSessionId = currentView === 'chat' ? selectedSessionId : null
+  const activeSidebarSessionIdentity = currentView === 'chat' ? selectedSessionIdentity : null
 
   const dndSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -499,7 +515,7 @@ export function ChatSidebar({
   // membership in the filtered set.
   const sessionMatchesFilters = useCallback(
     (session: SessionInfo) => {
-      if (statusFilter.length && !statusFilter.includes(sessionStatusBucket(dotStates[session.id]))) {
+      if (statusFilter.length && !statusFilter.includes(sessionStatusBucket(dotStates[sessionRowIdentity(session)]))) {
         return false
       }
 
@@ -558,6 +574,17 @@ export function ChatSidebar({
   // AND messaging, since all three can be pinned (see session-index.ts).
   const sessionByAnyId = useMemo(
     () => buildSessionByAnyId(visibleSessions, visibleCronSessions, visibleMessagingSessions),
+    [visibleSessions, visibleCronSessions, visibleMessagingSessions]
+  )
+
+  const sessionByRowIdentity = useMemo(
+    () =>
+      new Map(
+        [...visibleSessions, ...visibleCronSessions, ...visibleMessagingSessions].map(session => [
+          sessionRowIdentity(session),
+          session
+        ])
+      ),
     [visibleSessions, visibleCronSessions, visibleMessagingSessions]
   )
 
@@ -683,7 +710,7 @@ export function ChatSidebar({
 
   useEffect(() => {
     const next = resolveManualSessionOrderIds(
-      unpinnedAgentSessions.map(s => s.id),
+      unpinnedAgentSessions.map(sessionRowIdentity),
       agentOrderIds,
       agentOrderManual
     )
@@ -1443,12 +1470,12 @@ export function ChatSidebar({
   // it over the default sort, so stale/new ids reconcile on the next render.
   const reorderProjects = (ids: string[]) => setSidebarProjectOrderIds(ids)
 
-  // Sortable rows carry live session ids; the pinned store is keyed by durable
-  // (lineage-root) ids, so translate before persisting the new order.
+  // Sortable rows carry owner-qualified identities; the pinned store is keyed
+  // by durable lineage-root ids, so translate before persisting the new order.
   const reorderPinned = (ids: string[]) =>
     setPinnedSessionOrder(
       ids.map(id => {
-        const session = sessionByAnyId.get(id)
+        const session = sessionByRowIdentity.get(id)
 
         return session ? sessionPinId(session) : id
       })
@@ -1586,6 +1613,7 @@ export function ChatSidebar({
             {trimmedQuery && (
               <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
+                activeSessionIdentity={activeSidebarSessionIdentity}
                 contentClassName={cn('flex min-h-0 flex-1 flex-col gap-px pb-1.75', SCROLL_Y)}
                 emptyState={
                   searchPending ? (
@@ -1615,6 +1643,7 @@ export function ChatSidebar({
             {!trimmedQuery && (
               <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
+                activeSessionIdentity={activeSidebarSessionIdentity}
                 contentClassName="flex flex-col gap-px rounded-lg pb-2 pt-1"
                 dndSensors={dndSensors}
                 emptyState={<SidebarPinnedEmptyState />}
@@ -1640,6 +1669,7 @@ export function ChatSidebar({
               <SidebarSessionsSection
                 activeProjectId={activeProjectId}
                 activeSessionId={activeSidebarSessionId}
+                activeSessionIdentity={activeSidebarSessionIdentity}
                 // Inbox style is a render variant, not a grouping — it rides
                 // whichever view is active: flat recents, project lanes, and
                 // the overview previews all render the same card.
@@ -1836,6 +1866,7 @@ export function ChatSidebar({
                 return (
                   <SidebarSessionsSection
                     activeSessionId={activeSidebarSessionId}
+                    activeSessionIdentity={activeSidebarSessionIdentity}
                     contentClassName={cn('flex max-h-56 flex-col gap-px pb-1.75', GROUP_BODY)}
                     emptyState={null}
                     footer={

@@ -8,10 +8,19 @@ import { createClientSessionState } from '@/lib/chat-runtime'
 import type * as ChatRuntime from '@/lib/chat-runtime'
 import type * as Time from '@/lib/time'
 import type * as ComposerStatusStore from '@/store/composer-status'
+import { $sessions } from '@/store/session'
 import type * as SessionStore from '@/store/session'
-import { clearAllSessionStates, publishSessionState } from '@/store/session-states'
+import {
+  $sessionTiles,
+  clearAllSessionStates,
+  publishSessionState,
+  recordSessionEventScope
+} from '@/store/session-states'
 import type * as SessionStatesStore from '@/store/session-states'
+import { $todosBySession } from '@/store/todos'
 import type * as WindowsStore from '@/store/windows'
+
+import { startSessionDrag } from '../session-drag'
 
 import { SidebarSessionRow } from './session-row'
 
@@ -179,6 +188,7 @@ const renderRow = (session: SessionInfo, extra?: { card?: boolean }) =>
 describe('SidebarSessionRow running arc', () => {
   afterEach(() => {
     clearAllSessionStates()
+    $sessions.set([])
   })
 
   const arc = (container: HTMLElement) => container.querySelector('.arc-row')
@@ -190,9 +200,12 @@ describe('SidebarSessionRow running arc', () => {
   })
 
   it('paints the arc while the session is running', () => {
+    const session = makeSession({ title: 'Running' })
+
+    $sessions.set([session])
     publishSessionState('rt1', { ...createClientSessionState('s1'), busy: true })
 
-    const { container } = renderRow(makeSession({ title: 'Running' }))
+    const { container } = renderRow(session)
 
     expect(arc(container)).toBeTruthy()
   })
@@ -201,9 +214,12 @@ describe('SidebarSessionRow running arc', () => {
   // and nothing else — not its siblings, and not the list around them. Rows
   // render once per fiber, so counting `sessionTitle` counts repaints.
   it('repaints only the session whose turn started', () => {
+    const sessions = [makeSession({ id: 's1', title: 'One' }), makeSession({ id: 's2', title: 'Two' })]
+
+    $sessions.set(sessions)
     render(
       <>
-        {[makeSession({ id: 's1', title: 'One' }), makeSession({ id: 's2', title: 'Two' })].map(session => (
+        {sessions.map(session => (
           <SidebarSessionRow
             isPinned={false}
             isSelected={false}
@@ -233,6 +249,81 @@ describe('SidebarSessionRow running arc', () => {
 describe('SidebarSessionRow', () => {
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('drags the exact row owner into the Sessions workspace', () => {
+    const session = makeSession({
+      connection_id: 'source-b',
+      id: 'duplicate-id',
+      profile: 'worker',
+      title: 'Owner B session'
+    })
+
+    renderRow(session)
+    fireEvent.pointerDown(screen.getByText('Owner B session'))
+
+    expect(startSessionDrag).toHaveBeenCalledWith(
+      {
+        id: 'duplicate-id',
+        profile: 'worker',
+        title: 'Owner B session',
+        workspaceScope: {
+          ownerRoute: {
+            connectionId: 'source-b',
+            profile: 'worker',
+            targetProfile: 'worker'
+          },
+          workspaceMode: 'sessions'
+        }
+      },
+      expect.anything()
+    )
+  })
+
+  it('marks only the exact open owner when same-profile ids collide', () => {
+    const sessionA = makeSession({ connection_id: 'source-a', id: 'duplicate-id', profile: 'worker', title: 'Owner A' })
+    const sessionB = makeSession({ connection_id: 'source-b', id: 'duplicate-id', profile: 'worker', title: 'Owner B' })
+
+    $sessions.set([sessionA, sessionB])
+    $sessionTiles.set([
+      {
+        ownerRoute: { connectionId: 'source-b', profile: 'worker' },
+        storedSessionId: 'duplicate-id'
+      }
+    ])
+    const ownerA = renderRow(sessionA)
+    const ownerB = renderRow(sessionB)
+
+    expect(ownerA.container.querySelector('.bg-\\(--ui-row-open-background\\)')).toBeNull()
+    expect(ownerB.container.querySelector('.bg-\\(--ui-row-open-background\\)')).not.toBeNull()
+
+    $sessionTiles.set([])
+    $sessions.set([])
+  })
+
+  it('shows todo progress only on the exact owner when same-profile ids collide', () => {
+    const sessionA = makeSession({ connection_id: 'source-a', id: 'duplicate-id', profile: 'worker', title: 'Owner A' })
+    const sessionB = makeSession({ connection_id: 'source-b', id: 'duplicate-id', profile: 'worker', title: 'Owner B' })
+
+    $sessions.set([sessionA, sessionB])
+    recordSessionEventScope({ connectionId: 'source-a', profile: 'worker', session_id: 'runtime-a' })
+    publishSessionState('runtime-a', createClientSessionState('duplicate-id'))
+    $todosBySession.set({
+      'runtime-a': [
+        { content: 'Done', id: 'done', status: 'completed' },
+        { content: 'Working', id: 'working', status: 'in_progress' }
+      ]
+    })
+
+    const ownerA = renderRow(sessionA, { card: true })
+    const ownerB = renderRow(sessionB, { card: true })
+
+    expect(ownerA.container.textContent).toContain('1/2')
+    expect(ownerB.container.textContent).not.toContain('1/2')
+
+    $todosBySession.set({})
+    clearAllSessionStates()
+    $sessions.set([])
   })
 
   it('keeps an aria-label on the kebab without wrapping it in a Tip', () => {

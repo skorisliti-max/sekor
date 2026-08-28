@@ -3,6 +3,12 @@ import { atom } from 'nanostores'
 import { SLASH_COMMAND_RE } from '@/lib/chat-runtime'
 
 import type { ComposerAttachment } from './composer'
+import {
+  type ComposerStorageOwner,
+  decodeComposerStorageScopeKey,
+  normalizeComposerStorageOwner,
+  resolveComposerStorageScopeKey
+} from './composer-storage-scope'
 
 export interface QueuedPromptEntry {
   id: string
@@ -27,6 +33,7 @@ export const isSteerableEntry = (entry: Pick<QueuedPromptEntry, 'attachments' | 
 type QueueState = Record<string, QueuedPromptEntry[]>
 
 const STORAGE_KEY = 'hermes.desktop.composerQueue.v1'
+const PARK_STORAGE_KEY = 'hermes.desktop.composerQueueParks.v1'
 
 const load = (): QueueState => {
   if (typeof window === 'undefined') {
@@ -61,17 +68,105 @@ const save = (state: QueueState) => {
 
 export const $queuedPromptsBySession = atom<QueueState>(load())
 
+const loadParks = (): Record<string, true> => {
+  if (typeof window === 'undefined') {
+    return {}
+  }
+
+  try {
+    const raw = window.localStorage.getItem(PARK_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : null
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {}
+    }
+
+    return Object.fromEntries(
+      Object.keys(parsed)
+        .filter(key => parsed[key] === true)
+        .map(key => [key, true])
+    )
+  } catch {
+    return {}
+  }
+}
+
+const saveParks = (state: Record<string, true>): void => {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  try {
+    if (Object.keys(state).length === 0) {
+      window.localStorage.removeItem(PARK_STORAGE_KEY)
+    } else {
+      window.localStorage.setItem(PARK_STORAGE_KEY, JSON.stringify(state))
+    }
+  } catch {
+    // best-effort: storage may be unavailable, parking still works in-memory
+  }
+}
+
 /**
  * Sessions whose queue the user explicitly halted (Stop button / Esc). A parked
  * queue is skipped by both auto-drain paths until the user acts on it again —
  * resume, send-now, a manual drain, queueing a fresh prompt, or emptying the
- * queue all unpark. Deliberately in-memory only: a fresh app process starts
- * unparked, so restored-entry semantics stay a separate concern.
+ * queue all unpark. Persisted and synchronized across renderer windows so a
+ * Stop in one surface remains a drain boundary everywhere.
  */
-export const $parkedQueueSessions = atom<Record<string, true>>({})
+export const $parkedQueueSessions = atom<Record<string, true>>(loadParks())
+
+interface ComposerPersistenceResponse {
+  parks: Record<string, true>
+  queues: QueueState
+  result?: unknown
+}
+
+const coordinatedMutation = (operation: Record<string, unknown>): ComposerPersistenceResponse | null => {
+  const bridge = typeof window === 'undefined' ? undefined : window.hermesDesktop?.composerPersistence
+
+  if (!bridge) {
+    return null
+  }
+
+  const response = bridge.mutate({ operation, seed: { parks: loadParks(), queues: load() } })
+
+  if (!response || typeof response !== 'object') {
+    return null
+  }
+
+  const candidate = response as Partial<ComposerPersistenceResponse>
+
+  if (
+    !candidate.queues ||
+    typeof candidate.queues !== 'object' ||
+    Array.isArray(candidate.queues) ||
+    !candidate.parks ||
+    typeof candidate.parks !== 'object' ||
+    Array.isArray(candidate.parks)
+  ) {
+    return null
+  }
+
+  const coordinated = candidate as ComposerPersistenceResponse
+
+  $queuedPromptsBySession.set(coordinated.queues)
+  $parkedQueueSessions.set(coordinated.parks)
+  save(coordinated.queues)
+  saveParks(coordinated.parks)
+
+  return coordinated
+}
+
+export function reloadPersistedComposerQueue(): void {
+  if (!coordinatedMutation({ type: 'read' })) {
+    $queuedPromptsBySession.set(load())
+    $parkedQueueSessions.set(loadParks())
+  }
+}
 
 const setParked = (sid: string, parked: boolean) => {
-  const current = $parkedQueueSessions.get()
+  const current = loadParks()
 
   if (Boolean(current[sid]) === parked) {
     return
@@ -86,10 +181,18 @@ const setParked = (sid: string, parked: boolean) => {
   }
 
   $parkedQueueSessions.set(next)
+  saveParks(next)
 }
 
-const writeSession = (sid: string, queue: QueuedPromptEntry[]) => {
-  const current = $queuedPromptsBySession.get()
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', event => {
+    if (event.key === STORAGE_KEY || event.key === PARK_STORAGE_KEY) {
+      reloadPersistedComposerQueue()
+    }
+  })
+}
+
+const writeSessionSnapshot = (current: QueueState, sid: string, queue: QueuedPromptEntry[]) => {
   const next = { ...current }
 
   if (queue.length === 0) {
@@ -105,10 +208,22 @@ const writeSession = (sid: string, queue: QueuedPromptEntry[]) => {
   save(next)
 }
 
+const mutateSession = <T>(
+  sid: string,
+  mutation: (queue: QueuedPromptEntry[]) => { next: QueuedPromptEntry[]; result: T }
+): T => {
+  const current = load()
+  const { next, result } = mutation(current[sid] ?? [])
+
+  writeSessionSnapshot(current, sid, next)
+
+  return result
+}
+
 const sidOf = (key: string | null | undefined): null | string => {
   const trimmed = key?.trim()
 
-  return trimmed ? trimmed : null
+  return trimmed ? resolveComposerStorageScopeKey(trimmed) : null
 }
 
 const queueFor = (sid: string) => $queuedPromptsBySession.get()[sid] ?? []
@@ -121,6 +236,19 @@ export const getQueuedPrompts = (key: string | null | undefined): QueuedPromptEn
   const sid = sidOf(key)
 
   return sid ? queueFor(sid) : []
+}
+
+export const getLatestQueuedPrompts = (key: string | null | undefined): QueuedPromptEntry[] => {
+  const sid = sidOf(key)
+
+  if (!sid) {
+    return []
+  }
+
+  const coordinated = coordinatedMutation({ type: 'read' })
+  const queue = coordinated?.queues[sid] ?? load()[sid] ?? []
+
+  return queue.map(entry => ({ ...entry, attachments: cloneAttachments(entry.attachments) }))
 }
 
 export const enqueueQueuedPrompt = (
@@ -141,11 +269,15 @@ export const enqueueQueuedPrompt = (
     queuedAt: Date.now()
   }
 
-  writeSession(sid, [...queueFor(sid), entry])
-  // Queueing a new prompt is fresh intent to keep the conversation moving —
-  // a park from an earlier Stop must not hold this (or the entries ahead of
-  // it) back.
-  setParked(sid, false)
+  const coordinated = coordinatedMutation({ entry, scopeKey: sid, type: 'enqueue' })
+
+  if (!coordinated) {
+    mutateSession(sid, queue => ({ next: [...queue, entry], result: undefined }))
+    // Queueing a new prompt is fresh intent to keep the conversation moving —
+    // a park from an earlier Stop must not hold this (or the entries ahead of
+    // it) back.
+    setParked(sid, false)
+  }
 
   return entry
 }
@@ -157,15 +289,17 @@ export const dequeueQueuedPrompt = (key: string | null | undefined): null | Queu
     return null
   }
 
-  const [head, ...rest] = queueFor(sid)
+  const coordinated = coordinatedMutation({ scopeKey: sid, type: 'dequeue' })
 
-  if (!head) {
-    return null
+  if (coordinated) {
+    return (coordinated.result as QueuedPromptEntry | null | undefined) ?? null
   }
 
-  writeSession(sid, rest)
+  return mutateSession(sid, queue => {
+    const [head, ...rest] = queue
 
-  return head
+    return { next: head ? rest : queue, result: head ?? null }
+  })
 }
 
 export const removeQueuedPrompt = (key: string | null | undefined, id: string): boolean => {
@@ -175,16 +309,17 @@ export const removeQueuedPrompt = (key: string | null | undefined, id: string): 
     return false
   }
 
-  const queue = queueFor(sid)
-  const next = queue.filter(e => e.id !== id)
+  const coordinated = coordinatedMutation({ entryId: id, scopeKey: sid, type: 'remove' })
 
-  if (next.length === queue.length) {
-    return false
+  if (coordinated) {
+    return coordinated.result === true
   }
 
-  writeSession(sid, next)
+  return mutateSession(sid, queue => {
+    const next = queue.filter(entry => entry.id !== id)
 
-  return true
+    return { next, result: next.length !== queue.length }
+  })
 }
 
 export const promoteQueuedPrompt = (key: string | null | undefined, id: string): boolean => {
@@ -194,17 +329,23 @@ export const promoteQueuedPrompt = (key: string | null | undefined, id: string):
     return false
   }
 
-  const queue = queueFor(sid)
-  const index = queue.findIndex(e => e.id === id)
+  const coordinated = coordinatedMutation({ entryId: id, scopeKey: sid, type: 'promote' })
 
-  if (index <= 0) {
-    return false
+  if (coordinated) {
+    return coordinated.result === true
   }
 
-  const entry = queue[index]!
-  writeSession(sid, [entry, ...queue.slice(0, index), ...queue.slice(index + 1)])
+  return mutateSession(sid, queue => {
+    const index = queue.findIndex(entry => entry.id === id)
 
-  return true
+    if (index <= 0) {
+      return { next: queue, result: false }
+    }
+
+    const entry = queue[index]!
+
+    return { next: [entry, ...queue.slice(0, index), ...queue.slice(index + 1)], result: true }
+  })
 }
 
 export const updateQueuedPrompt = (
@@ -218,37 +359,44 @@ export const updateQueuedPrompt = (
     return false
   }
 
-  const queue = queueFor(sid)
-  let changed = false
-
-  const next = queue.map(entry => {
-    if (entry.id !== id) {
-      return entry
-    }
-
-    const attachments = update.attachments ? cloneAttachments(update.attachments) : entry.attachments
-
-    if (entry.text === update.text && !update.attachments) {
-      return entry
-    }
-
-    changed = true
-
-    // The user rewrote the text, so any display projection it carried (a
-    // `/skill` invocation standing in for the expanded body) no longer
-    // describes it — what they typed is now what sends.
-    const { displayText: _dropped, ...rest } = entry
-
-    return { ...rest, text: update.text, attachments }
+  const coordinated = coordinatedMutation({
+    ...(update.attachments ? { attachments: cloneAttachments(update.attachments) } : {}),
+    entryId: id,
+    scopeKey: sid,
+    text: update.text,
+    type: 'update'
   })
 
-  if (!changed) {
-    return false
+  if (coordinated) {
+    return coordinated.result === true
   }
 
-  writeSession(sid, next)
+  return mutateSession(sid, queue => {
+    let changed = false
 
-  return true
+    const next = queue.map(entry => {
+      if (entry.id !== id) {
+        return entry
+      }
+
+      const attachments = update.attachments ? cloneAttachments(update.attachments) : entry.attachments
+
+      if (entry.text === update.text && !update.attachments) {
+        return entry
+      }
+
+      changed = true
+
+      // The user rewrote the text, so any display projection it carried (a
+      // `/skill` invocation standing in for the expanded body) no longer
+      // describes it — what they typed is now what sends.
+      const { displayText: _dropped, ...rest } = entry
+
+      return { ...rest, text: update.text, attachments }
+    })
+
+    return { next, result: changed }
+  })
 }
 
 export const updateQueuedPromptText = (key: string | null | undefined, id: string, text: string): boolean =>
@@ -257,11 +405,35 @@ export const updateQueuedPromptText = (key: string | null | undefined, id: strin
 export const clearQueuedPrompts = (key: string | null | undefined) => {
   const sid = sidOf(key)
 
-  if (!sid || !(sid in $queuedPromptsBySession.get())) {
+  if (!sid) {
     return
   }
 
-  writeSession(sid, [])
+  if (!coordinatedMutation({ scopeKey: sid, type: 'clear' })) {
+    mutateSession(sid, () => ({ next: [], result: undefined }))
+  }
+}
+
+export function clearQueuedPromptsForOwnerLineage(
+  owner: ComposerStorageOwner,
+  storedSessionIds: readonly (null | string | undefined)[]
+): void {
+  const normalizedOwner = normalizeComposerStorageOwner(owner)
+  const ids = new Set(storedSessionIds.flatMap(id => (id?.trim() ? [id.trim()] : [])))
+
+  for (const key of Object.keys($queuedPromptsBySession.get())) {
+    const decoded = decodeComposerStorageScopeKey(key)
+
+    if (
+      decoded?.format === 'canonical' &&
+      decoded.storedSessionId &&
+      ids.has(decoded.storedSessionId) &&
+      decoded.owner.connectionId === normalizedOwner.connectionId &&
+      decoded.owner.profile === normalizedOwner.profile
+    ) {
+      clearQueuedPrompts(key)
+    }
+  }
 }
 
 /**
@@ -271,23 +443,34 @@ export const clearQueuedPrompts = (key: string | null | undefined) => {
  * entries enqueued under the old id would otherwise be stranded under a key
  * nothing reads anymore. No-op unless both keys resolve and differ.
  */
-export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: string | null | undefined): boolean => {
-  const from = sidOf(fromKey)
-  const to = sidOf(toKey)
-
+export function migrateQueuedPromptsExact(from: string, to: string, transactionId?: string): boolean {
   if (!from || !to || from === to) {
     return false
   }
 
-  const pending = queueFor(from)
+  const coordinated = coordinatedMutation({
+    fromScopeKey: from,
+    toScopeKey: to,
+    ...(transactionId ? { transactionId } : {}),
+    type: 'migrate'
+  })
+
+  if (coordinated) {
+    return coordinated.result === true
+  }
+
+  const current = load()
+  const pending = current[from] ?? []
 
   if (pending.length === 0) {
+    $queuedPromptsBySession.set(current)
+
     return false
   }
 
-  const next = { ...$queuedPromptsBySession.get() }
+  const next = { ...current }
   delete next[from]
-  next[to] = [...queueFor(to), ...pending]
+  next[to] = [...(current[to] ?? []), ...pending]
 
   $queuedPromptsBySession.set(next)
   save(next)
@@ -295,12 +478,60 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: 
   // The park is a property of the entries the user halted — it re-homes with
   // them. Without this, a backend bounce right after Stop would shed the park
   // and auto-send the exact prompts the user just held back.
-  if ($parkedQueueSessions.get()[from]) {
+  // Read persisted park truth at the migration boundary: a peer BrowserWindow
+  // may have handled Stop before this renderer receives its storage event.
+  if (loadParks()[from]) {
     setParked(from, false)
     setParked(to, true)
   }
 
   return true
+}
+
+export interface PreparedQueuedPromptsMigration {
+  changed: boolean
+  complete: () => void
+  rollback: () => void
+}
+
+/** Prepare a reversible queue/park move for the cross-store handoff commit. */
+export function prepareQueuedPromptsMigrationExact(
+  from: string,
+  to: string,
+  transactionId: string
+): PreparedQueuedPromptsMigration {
+  const usesCoordinator = Boolean(typeof window !== 'undefined' && window.hermesDesktop?.composerPersistence)
+  const previousQueues = load()
+  const previousParks = loadParks()
+  const changed = migrateQueuedPromptsExact(from, to, transactionId)
+
+  return {
+    changed,
+    complete: () => {
+      if (usesCoordinator) {
+        coordinatedMutation({ transactionId, type: 'finalize-migrate' })
+      }
+    },
+    rollback: () => {
+      if (usesCoordinator) {
+        coordinatedMutation({ transactionId, type: 'rollback-migrate' })
+
+        return
+      }
+
+      $queuedPromptsBySession.set(previousQueues)
+      $parkedQueueSessions.set(previousParks)
+      save(previousQueues)
+      saveParks(previousParks)
+    }
+  }
+}
+
+export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: string | null | undefined): boolean => {
+  const from = sidOf(fromKey)
+  const to = sidOf(toKey)
+
+  return from && to ? migrateQueuedPromptsExact(from, to) : false
 }
 
 /**
@@ -312,10 +543,23 @@ export const migrateQueuedPrompts = (fromKey: string | null | undefined, toKey: 
 export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
   const sid = sidOf(key)
 
-  if (!sid || queueFor(sid).length === 0) {
+  if (!sid) {
     return false
   }
 
+  const coordinated = coordinatedMutation({ scopeKey: sid, type: 'park' })
+
+  if (coordinated) {
+    return coordinated.result === true
+  }
+
+  const current = load()
+
+  if ((current[sid] ?? []).length === 0) {
+    return false
+  }
+
+  $queuedPromptsBySession.set(current)
   setParked(sid, true)
 
   return true
@@ -325,7 +569,7 @@ export const parkQueuedPrompts = (key: string | null | undefined): boolean => {
 export const unparkQueuedPrompts = (key: string | null | undefined): void => {
   const sid = sidOf(key)
 
-  if (sid) {
+  if (sid && !coordinatedMutation({ scopeKey: sid, type: 'unpark' })) {
     setParked(sid, false)
   }
 }

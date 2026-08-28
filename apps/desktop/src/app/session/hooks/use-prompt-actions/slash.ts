@@ -19,6 +19,7 @@ import { setSessionYolo } from '@/lib/yolo-session'
 import { openCommandPalettePage } from '@/store/command-palette'
 import { setComposerDraft } from '@/store/composer'
 import { enqueueQueuedPrompt } from '@/store/composer-queue'
+import { decodeComposerStorageScopeKey } from '@/store/composer-storage-scope'
 import { applyGoalStatusText } from '@/store/goals'
 import { dismissNotification, notify, notifyError } from '@/store/notifications'
 import { setPetScale } from '@/store/pet-gallery'
@@ -42,7 +43,8 @@ import {
   setSessions,
   setYoloActive
 } from '@/store/session'
-import { $sessionStates } from '@/store/session-states'
+import { requestForSessionProfile } from '@/store/session-request-router'
+import { $sessionStates, runtimeIdForExactSessionTile } from '@/store/session-states'
 import {
   applyWakeStartResult,
   applyWakeStatus,
@@ -172,7 +174,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
     handoffSession,
     openMemoryGraph,
     refreshSessions,
-    requestGateway,
+    requestGateway: ambientRequestGateway,
     resumeStoredSession,
     selectedStoredSessionIdRef,
     startFreshSessionDraft,
@@ -183,7 +185,60 @@ export function useSlashCommand(deps: SlashCommandDeps) {
   const compressInFlightRef = useRef(new Set<string>())
 
   return useCallback(
-    async (rawCommand: string, options?: { sessionId?: string; recordInput?: boolean }) => {
+    async (
+      rawCommand: string,
+      options?: Pick<
+        SubmitTextOptions,
+        'composerStorageScope' | 'fromQueue' | 'sessionId' | 'storedSessionId'
+      > & {
+        recordInput?: boolean
+      }
+    ) => {
+      const storageScope = options?.composerStorageScope
+        ? decodeComposerStorageScopeKey(options.composerStorageScope)
+        : null
+
+      // A queue scope is both the exact owner and the durable target. Fail
+      // closed before any RPC when untrusted drain metadata disagrees, so the
+      // caller retains the queued entry instead of consuming it on another
+      // connection's same-named session.
+      if (
+        options?.composerStorageScope &&
+        (!storageScope ||
+          storageScope.format !== 'canonical' ||
+          storageScope.storedSessionId !== (options.storedSessionId ?? null))
+      ) {
+        return false
+      }
+
+      if (options?.fromQueue && options.sessionId && options.storedSessionId) {
+        // Canonical queue identity names an exact owner. The legacy bare
+        // stored→runtime map cannot: duplicate sources may expose the same
+        // durable id, and whichever binding wrote last would falsely reject
+        // the other owner's live tile forever. Only an exact owner-qualified
+        // tile binding can contradict this explicit target. An unbound/missing
+        // exact tile is not proof of mismatch, so the caller's explicit runtime
+        // remains authoritative (resolveTargetSessionId's highest-trust rung).
+        const boundRuntimeId =
+          storageScope?.format === 'canonical'
+            ? runtimeIdForExactSessionTile(options.storedSessionId, storageScope.owner)
+            : getRuntimeIdForStoredSession(options.storedSessionId)
+
+        if (boundRuntimeId && boundRuntimeId !== options.sessionId) {
+          return false
+        }
+      }
+
+      const requestGateway: GatewayRequest =
+        storageScope?.format === 'canonical'
+          ? (method, params = {}, timeoutMs) =>
+              requestForSessionProfile(storageScope.owner, ambientRequestGateway, method, params, timeoutMs)
+          : ambientRequestGateway
+
+      // Direct composer dispatches preserve the historical "handled" contract;
+      // queue drains require positive proof below before they may consume.
+      let commandExecuted = !options?.fromQueue
+
       // Resolve the session this command targets through the SHARED ladder that
       // submit.ts uses. A slash command runs backend commands against a runtime
       // session, and per-session state (`/goal`, `/usage`, `/status`) is keyed by
@@ -198,8 +253,12 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           activeRuntimeId: activeSessionIdRef.current,
           createSession: () => createBackendSessionForSend(preview),
           explicitRuntimeId: sessionHint,
+          explicitStoredSessionId: options?.storedSessionId,
           getRuntimeIdForStoredSession,
+          owner: storageScope?.format === 'canonical' ? storageScope.owner : undefined,
+          ownerProfile: storageScope?.format === 'canonical' ? storageScope.owner.profile : undefined,
           requestGateway,
+          resumeIdentity: storageScope?.format === 'canonical' ? options?.composerStorageScope : undefined,
           routedStoredSessionId: getRoutedStoredSessionId(),
           selectedStoredSessionId: selectedStoredSessionIdRef.current
         })
@@ -230,7 +289,10 @@ export function useSlashCommand(deps: SlashCommandDeps) {
         // to updateSessionState re-keyed the tile's cache entry onto the
         // primary's stored session. Fall back to the selection only for a
         // session with no published state yet (a draft this call just created).
-        const storedSessionId = $sessionStates.get()[sessionId]?.storedSessionId ?? selectedStoredSessionIdRef.current
+        const storedSessionId =
+          options?.storedSessionId ??
+          $sessionStates.get()[sessionId]?.storedSessionId ??
+          selectedStoredSessionIdRef.current
 
         // Header carries the command token only. The full invocation would
         // duplicate long args — `/goal <prose>` echoed the whole goal in the
@@ -269,7 +331,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
         const handleDispatch = async (
           dispatch: NonNullable<ReturnType<typeof parseCommandDispatch>>
-        ): Promise<void> => {
+        ): Promise<boolean> => {
           if (dispatch.type === 'exec' || dispatch.type === 'plugin') {
             // `/goal clear|pause|resume|status` can come back as a TYPED exec
             // dispatch (command.dispatch routing) instead of the plain-output
@@ -284,13 +346,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
             renderSlashOutput(dispatch.output ?? '(no output)')
 
-            return
+            return true
           }
 
           if (dispatch.type === 'alias') {
             await runSlash(`/${dispatch.target}${arg ? ` ${arg}` : ''}`, sessionId, false)
 
-            return
+            return commandExecuted
           }
 
           // send / prefill carry an optional `notice` (e.g. "⊙ Goal set …")
@@ -319,7 +381,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               setComposerDraft(message)
             }
 
-            return
+            return true
           }
 
           if (!message) {
@@ -327,7 +389,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               `/${name}: ${dispatch.type === 'skill' ? 'skill payload missing message' : 'empty message'}`
             )
 
-            return
+            return true
           }
 
           // A skill/bundle dispatch's `message` is the expanded skill body —
@@ -342,6 +404,15 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           // is on screen, while this command runs against the session
           // resolveTargetSessionId picked, routinely a different one.
           if (isTargetSessionBusy($sessionStates.get(), sessionId, busyRef.current)) {
+            // A queued slash is the entry currently holding the drain lock. If
+            // its target becomes busy after slash.exec, leave that source entry
+            // intact so the bounded drainer can retry it; replacing it with the
+            // expanded payload would falsely settle a command whose kickoff was
+            // never accepted.
+            if (options?.fromQueue) {
+              return false
+            }
+
             // The backend already executed the command — for `/goal <text>`
             // the goal is set and `message` is its kickoff prompt. Dropping
             // it here loses the kickoff silently (the goal exists but the
@@ -353,7 +424,11 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             // rather than re-reading the globals here — a session switch between
             // dispatch and this branch would otherwise queue the kickoff on
             // whichever chat is now in front.
-            const queueKey = resolveComposerSessionKey(storedSessionId, $sessions.get()) || storedSessionId || sessionId
+            const queueKey =
+              options?.composerStorageScope ||
+              resolveComposerSessionKey(storedSessionId, $sessions.get()) ||
+              storedSessionId ||
+              sessionId
 
             if (enqueueQueuedPrompt(queueKey, { attachments: [], text: message, displayText })) {
               renderSlashOutput('session busy — message queued to send when the current turn finishes')
@@ -361,7 +436,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               renderSlashOutput('session busy — /interrupt the current turn before sending this command')
             }
 
-            return
+            return true
           }
 
           // Submit into the session this command was resolved against — the
@@ -372,7 +447,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           // its kickoff as a user message into whatever conversation was on
           // screen. Every other target the dispatcher serves (tile, background
           // queue drain, a session created by this very call) had the same leak.
-          await submitPromptText(message, { sessionId, storedSessionId, displayText })
+          return await submitPromptText(message, {
+            composerStorageScope: options?.composerStorageScope,
+            fromQueue: options?.fromQueue,
+            sessionId,
+            storedSessionId,
+            displayText
+          })
         }
 
         try {
@@ -384,10 +465,12 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           const dispatch = parseCommandDispatch(result)
 
           if (dispatch) {
-            await handleDispatch(dispatch)
+            commandExecuted = await handleDispatch(dispatch)
 
             return
           }
+
+          commandExecuted = true
 
           const output = result && typeof result === 'object' ? (result as SlashExecResponse) : null
           const body = output?.output || `/${name}: no output`
@@ -421,7 +504,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             return
           }
 
-          await handleDispatch(dispatch)
+          commandExecuted = await handleDispatch(dispatch)
         } catch (err) {
           // "not a quick/plugin/skill command" just means the fallback had
           // nothing to add — the slash.exec failure (worker timeout, crash) is
@@ -469,6 +552,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           // requestGateway layer keeps (30s) is too tight for RPCs that do
           // real work.
           const result = await requestGateway<unknown>(surface.rpc, params, surface.timeoutMs)
+          commandExecuted = true
           const body = renderRpcResult(result, ctx.name)
 
           renderSlashOutput(body || `/${ctx.name}: no output`)
@@ -556,6 +640,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
                   SESSION_COMPRESS_TIMEOUT_MS
                 ),
               {
+                recoveryKey: storageScope?.format === 'canonical' ? options?.composerStorageScope : undefined,
                 requestGateway,
                 onRecovered: recoveredId => {
                   // Move the in-flight claim onto the live id so the coalesce
@@ -1089,6 +1174,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
         switch (surface?.kind) {
           case 'unavailable': {
+            commandExecuted = true
             const resolved = await withSlashOutput(ctx)
             resolved?.render(desktopSlashUnavailableMessage(name) || `/${name} is not available in the desktop app.`)
 
@@ -1096,9 +1182,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           }
 
           case 'picker':
+            commandExecuted = true
+
             return openPicker(surface.picker, ctx)
 
           case 'action':
+            commandExecuted = true
+
             return actionHandlers[surface.action](ctx)
 
           case 'rpc':
@@ -1110,7 +1200,9 @@ export function useSlashCommand(deps: SlashCommandDeps) {
         }
       }
 
-      await runSlash(rawCommand, options?.sessionId, options?.recordInput ?? true)
+      await runSlash(rawCommand, options?.sessionId ?? undefined, options?.recordInput ?? true)
+
+      return commandExecuted
     },
     [
       activeSessionIdRef,
@@ -1125,7 +1217,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
       handoffSession,
       openMemoryGraph,
       refreshSessions,
-      requestGateway,
+      ambientRequestGateway,
       resumeStoredSession,
       selectedStoredSessionIdRef,
       startFreshSessionDraft,

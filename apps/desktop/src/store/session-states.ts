@@ -31,6 +31,11 @@ import {
 } from '@/components/pane-shell/tree/store'
 import { $workspaceMode } from '@/components/pane-shell/workspace-scope'
 import type { WorkspaceMode } from '@/contrib/types'
+import {
+  ownerQualifiedSessionIdentity,
+  sessionRowIdentity,
+  sessionRowIdentityForOwner
+} from '@/lib/session-row-identity'
 import { stableArray } from '@/lib/stable-array'
 import { readJson, writeJson } from '@/lib/storage'
 import type { SessionInfo } from '@/types/hermes'
@@ -40,7 +45,10 @@ import { clearAllProviderWaits, clearSessionProviderWait } from './provider-wait
 import {
   $activeSessionId,
   $connection,
+  $cronSessions,
   $lastReadAtBySessionId,
+  $messagingSessions,
+  $primarySessionOwnerIntent,
   $selectedStoredSessionId,
   $sessions,
   clearReadBaseline,
@@ -77,10 +85,16 @@ export const $sessionStates = atom<Record<string, ClientSessionState>>({})
 // ---------------------------------------------------------------------------
 
 const sessionScopeByRuntimeId = new Map<string, string>()
+const sessionOwnerRouteByRuntimeId = new Map<string, SessionOwnerRoute>()
 
 export function recordSessionEventScope(event: { connectionId?: string; profile?: string; session_id?: string }): void {
   if (event.session_id && event.connectionId) {
-    sessionScopeByRuntimeId.set(event.session_id, registryBackendScopeKey(event.connectionId, event.profile))
+    const profile = normalizeProfileKey(event.profile)
+    sessionScopeByRuntimeId.set(event.session_id, registryBackendScopeKey(event.connectionId, profile))
+    sessionOwnerRouteByRuntimeId.set(event.session_id, {
+      connectionId: event.connectionId.trim(),
+      profile
+    })
   }
 }
 
@@ -377,6 +391,13 @@ function handleTransition(previous: ClientSessionState | null, next: ClientSessi
     return
   }
 
+  const ownerRoute = sessionOwnerRouteByRuntimeId.get(runtimeId)
+
+  const readIdentity = ownerRoute
+    ? (sessionRowIdentityForOwner(ownerLookupSessionRows(), storedId, ownerRoute) ??
+      ownerQualifiedSessionIdentity(ownerRoute.connectionId, ownerRoute.profile, storedId))
+    : (sessionRowIdentityForOwner(ownerLookupSessionRows(), storedId) ?? storedId)
+
   const wasWorking = previous?.busy ?? false
 
   if (next.busy && !wasWorking) {
@@ -385,23 +406,25 @@ function handleTransition(previous: ClientSessionState | null, next: ClientSessi
     // completion's re-asserts. Dropping it here means this turn's finish
     // re-lights even if it lands within the same millisecond as the last
     // read (same-tick submit → finish in tests and fast local models).
-    clearReadBaseline(storedId)
+    clearReadBaseline(storedId, ownerRoute)
   } else if (!next.busy && wasWorking) {
     markSettled(storedId)
 
     // FOCUSED, not selected: a session finishing in the tile the user is
     // watching is already seen, and a tile is never the primary selection.
-    if (storedId !== $focusedStoredSessionId.get()) {
+    const focusedReadIdentity = $focusedSessionRowIdentity.get() ?? $focusedStoredSessionId.get()
+
+    if (readIdentity !== focusedReadIdentity) {
       // Re-light only genuinely new completions: if the user already viewed
       // this session (or its family) at or after this settle moment, a
       // re-assert of the same completion must not re-arm the dot. `-1` for
       // "never read" (not `0`) so fake-timer tests pinned to t=0 still light.
-      const lastReadAt = $lastReadAtBySessionId.get()[storedId] ?? -1
+      const lastReadAt = $lastReadAtBySessionId.get()[readIdentity] ?? -1
 
       if (Date.now() > lastReadAt) {
         // Flags the transient atom AND persists a marker, so the green dot
         // survives an app restart (see session-unread.ts).
-        markSessionUnreadFinished(storedId)
+        markSessionUnreadFinished(storedId, ownerRoute)
       }
     }
   }
@@ -501,6 +524,7 @@ export function dropSessionState(runtimeId: string) {
   clearWatchdog(runtimeId)
   clearSessionProviderWait(runtimeId)
   sessionScopeByRuntimeId.delete(runtimeId)
+  sessionOwnerRouteByRuntimeId.delete(runtimeId)
 
   const current = $sessionStates.get()
   setSessionStalled(current[runtimeId]?.storedSessionId, false)
@@ -527,6 +551,7 @@ export function clearAllSessionStates() {
   settledExpiry.clear()
   clearAllProviderWaits()
   sessionScopeByRuntimeId.clear()
+  sessionOwnerRouteByRuntimeId.clear()
   $stalledSessionIds.set([])
   $sessionStates.set({})
 }
@@ -635,6 +660,60 @@ const storedIds = (
   return [...ids]
 }
 
+/** Translate raw status memberships into rendered-row identities. Registry
+ * events carry their exact owner; ambiguous raw ids without one fail closed so
+ * activity from source A can never paint source B's duplicate row. Unique and
+ * ownerless legacy rows retain the raw key for existing consumers. */
+export function sessionStatusMembershipIdentities(
+  ids: readonly string[],
+  states: Record<string, ClientSessionState>,
+  sessions: readonly SessionInfo[],
+  pred: (state: ClientSessionState) => boolean = () => true
+): string[] {
+  const identities = new Set<string>()
+
+  for (const id of ids) {
+    const ownerRoutes = new Map<string, SessionOwnerRoute>()
+
+    for (const [runtimeId, state] of Object.entries(states)) {
+      if (!pred(state) || !lineageAliases(state.storedSessionId ?? runtimeId, sessions).includes(id)) {
+        continue
+      }
+
+      const ownerRoute = sessionOwnerRouteByRuntimeId.get(runtimeId)
+
+      if (ownerRoute) {
+        ownerRoutes.set(`${ownerRoute.connectionId}\0${ownerRoute.profile}`, ownerRoute)
+      }
+    }
+
+    if (ownerRoutes.size > 0) {
+      for (const ownerRoute of ownerRoutes.values()) {
+        identities.add(ownerQualifiedSessionIdentity(ownerRoute.connectionId, ownerRoute.profile, id))
+      }
+
+      const matchingRows = sessions.filter(session => session.id === id || session._lineage_root_id === id)
+
+      if (matchingRows.length <= 1) {
+        identities.add(id)
+      }
+
+      continue
+    }
+
+    const matchingRows = sessions.filter(session => session.id === id || session._lineage_root_id === id)
+
+    if (matchingRows.length === 1) {
+      identities.add(sessionRowIdentity(matchingRows[0]))
+      identities.add(id)
+    } else if (matchingRows.length === 0) {
+      identities.add(id)
+    }
+  }
+
+  return [...identities]
+}
+
 let workingIds: readonly string[] = []
 export const $workingSessionIds = computed(
   [$sessionStates, $sessions],
@@ -721,6 +800,9 @@ export interface SessionTile {
   workspaceOwnerKey?: string
   /** Credential-free exact route used to resume this tab after relaunch. */
   ownerRoute?: SessionOwnerRoute
+  /** Runtime-only epoch for the exact owner route. Async resume results may
+   *  bind only while the epoch they captured is still current. */
+  ownerGeneration?: number
   /** Stable title for hidden relationship chats absent from the Sessions list. */
   workspaceTabTitle?: string
 }
@@ -742,6 +824,44 @@ const TILES_KEY = 'hermes.desktop.sessionTiles.v2'
 const LEGACY_TILES_KEY = 'hermes.desktop.sessionTiles.v1'
 const TILE_PANE_PREFIX = 'session-tile:'
 const BOTS_TILE_BUCKET = '__bots_workspace__'
+
+/** Stable owner-qualified identity for one tile. Ownerless persisted tiles keep
+ * their historical raw-id shape so existing layouts restore unchanged. */
+export function sessionTileIdentity(storedSessionId: string, ownerRoute?: SessionOwnerRoute): string {
+  return ownerRoute
+    ? ownerQualifiedSessionIdentity(ownerRoute.connectionId, ownerRoute.profile, storedSessionId)
+    : storedSessionId
+}
+
+export function sessionTilePaneId(storedSessionId: string, ownerRoute?: SessionOwnerRoute): string {
+  return `${TILE_PANE_PREFIX}${sessionTileIdentity(storedSessionId, ownerRoute)}`
+}
+
+const tileIdentity = (tile: Pick<SessionTile, 'ownerRoute' | 'storedSessionId'>): string =>
+  sessionTileIdentity(tile.storedSessionId, tile.ownerRoute)
+
+const tileForIdentity = (tiles: readonly SessionTile[], identity: string): SessionTile | undefined =>
+  tiles.find(tile => tileIdentity(tile) === identity)
+
+/** Legacy raw-id callers may target a sole tile, but never guess between exact
+ * owners. Explicit owner routes always win. */
+const resolveTileTargetIdentity = (
+  tiles: readonly SessionTile[],
+  storedSessionId: string,
+  ownerRoute?: SessionOwnerRoute
+): string => {
+  if (ownerRoute) {
+    return sessionTileIdentity(storedSessionId, ownerRoute)
+  }
+
+  if (tileForIdentity(tiles, storedSessionId)) {
+    return storedSessionId
+  }
+
+  const matches = tiles.filter(tile => tile.storedSessionId === storedSessionId)
+
+  return matches.length === 1 ? tileIdentity(matches[0]) : storedSessionId
+}
 
 /** Persisted placement — `dir` + strip slot (`before`) + dock `anchor` so a
  *  restart / profile swap re-adopts tiles in the same order, not all stacked
@@ -843,7 +963,7 @@ function loadTilesByProfile(): Record<string, StoredTile[]> {
 
   if (byProfile[BOTS_TILE_BUCKET]?.length) {
     byProfile[BOTS_TILE_BUCKET] = [
-      ...new Map(byProfile[BOTS_TILE_BUCKET].map(tile => [tile.storedSessionId, tile])).values()
+      ...new Map(byProfile[BOTS_TILE_BUCKET].map(tile => [tileIdentity(tile), tile])).values()
     ]
   }
 
@@ -910,12 +1030,62 @@ if (!isSecondaryWindow() && !isBrowserWindow()) {
   })
 }
 
-export function patchSessionTile(storedSessionId: string, patch: Partial<SessionTile>) {
-  saveTiles($sessionTiles.get().map(t => (t.storedSessionId === storedSessionId ? { ...t, ...patch } : t)))
+export function patchSessionTile(storedSessionId: string, patch: Partial<SessionTile>, ownerRoute?: SessionOwnerRoute) {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, ownerRoute)
+
+  saveTiles(tiles.map(tile => (tileIdentity(tile) === identity ? { ...tile, ...patch } : tile)))
 }
 
-export function sessionTileOwnerRoute(storedSessionId: string): SessionOwnerRoute | undefined {
-  return $sessionTiles.get().find(tile => tile.storedSessionId === storedSessionId)?.ownerRoute
+export function sessionTileOwnerGeneration(storedSessionId: string, ownerRoute?: SessionOwnerRoute): number {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, ownerRoute)
+
+  return tileForIdentity(tiles, identity)?.ownerGeneration ?? 0
+}
+
+/** Apply an async owner-scoped result only to the tile generation that started
+ * it. Re-homing the same durable id must make every old owner's result stale. */
+export function patchSessionTileForOwnerGeneration(
+  storedSessionId: string,
+  ownerGeneration: number,
+  patch: Partial<SessionTile>,
+  ownerRoute?: SessionOwnerRoute
+): boolean {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, ownerRoute)
+  const tile = tileForIdentity(tiles, identity)
+
+  if (!tile || (tile.ownerGeneration ?? 0) !== ownerGeneration) {
+    return false
+  }
+
+  patchSessionTile(storedSessionId, patch, tile.ownerRoute)
+
+  return true
+}
+
+export function sessionTileOwnerRoute(
+  storedSessionId: string,
+  ownerRoute?: SessionOwnerRoute
+): SessionOwnerRoute | undefined {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, ownerRoute)
+
+  return tileForIdentity(tiles, identity)?.ownerRoute
+}
+
+/** Runtime bound to one exact owner-qualified tile. `undefined` means that
+ * owner has no tile; `null` means the tile exists but is not currently bound.
+ * Keep those states distinct so callers never fall back to an ambiguous bare
+ * stored-id map merely because an exact tile is between bindings. */
+export function runtimeIdForExactSessionTile(
+  storedSessionId: string,
+  ownerRoute: SessionOwnerRoute
+): string | null | undefined {
+  const tile = tileForIdentity($sessionTiles.get(), sessionTileIdentity(storedSessionId, ownerRoute))
+
+  return tile ? (tile.runtimeId ?? null) : undefined
 }
 
 /**
@@ -1071,17 +1241,30 @@ export function storedSessionIdForRuntimeId(sessionId: string): null | string {
   return mirrored || null
 }
 
-export function setSessionTileWorkspaceScope(storedSessionId: string, scope: SessionTileWorkspaceScope): boolean {
-  const tile = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
+export function setSessionTileWorkspaceScope(
+  storedSessionId: string,
+  scope: SessionTileWorkspaceScope,
+  currentOwnerRoute?: SessionOwnerRoute
+): boolean {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, currentOwnerRoute ?? scope.ownerRoute)
+  const tile = tileForIdentity(tiles, identity)
   const workspaceOwnerKey = scope.workspaceMode === 'bots' ? scope.workspaceOwnerKey : undefined
-  const ownerRoute = scope.workspaceMode === 'bots' ? scope.ownerRoute : undefined
-  const workspaceTabTitle = scope.workspaceMode === 'bots' ? scope.workspaceTabTitle : undefined
+  const ownerRoute = scope.ownerRoute
+  const workspaceTabTitle = scope.workspaceTabTitle
+
+  const ownerChanged =
+    tile?.ownerRoute?.connectionId !== ownerRoute?.connectionId ||
+    tile?.ownerRoute?.mode !== ownerRoute?.mode ||
+    tile?.ownerRoute?.profile !== ownerRoute?.profile ||
+    tile?.ownerRoute?.targetProfile !== ownerRoute?.targetProfile
 
   if (
     !tile ||
     ((tile.workspaceMode ?? 'sessions') === scope.workspaceMode &&
       tile.workspaceOwnerKey === workspaceOwnerKey &&
       tile.ownerRoute?.connectionId === ownerRoute?.connectionId &&
+      tile.ownerRoute?.mode === ownerRoute?.mode &&
       tile.ownerRoute?.profile === ownerRoute?.profile &&
       tile.ownerRoute?.targetProfile === ownerRoute?.targetProfile &&
       tile.workspaceTabTitle === workspaceTabTitle)
@@ -1089,12 +1272,18 @@ export function setSessionTileWorkspaceScope(storedSessionId: string, scope: Ses
     return false
   }
 
-  patchSessionTile(storedSessionId, {
-    ownerRoute,
-    workspaceMode: scope.workspaceMode,
-    workspaceOwnerKey,
-    workspaceTabTitle
-  })
+  patchSessionTile(
+    storedSessionId,
+    {
+      ...(ownerChanged ? { error: undefined, runtimeId: undefined } : {}),
+      ownerRoute,
+      ownerGeneration: ownerChanged ? (tile.ownerGeneration ?? 0) + 1 : tile.ownerGeneration,
+      workspaceMode: scope.workspaceMode,
+      workspaceOwnerKey,
+      workspaceTabTitle
+    },
+    tile.ownerRoute
+  )
 
   return true
 }
@@ -1155,7 +1344,7 @@ export function resetTileRuntimeBindings(
     return !reconnected.profile || (route.targetProfile || route.profile) === reconnected.profile
   }
 
-  const preservedStoredIds = new Set(
+  const preservedTileIdentities = new Set(
     tiles
       .filter(
         tile =>
@@ -1163,13 +1352,22 @@ export function resetTileRuntimeBindings(
           Boolean(tile.ownerRoute?.connectionId) &&
           (!(reconnected || liveConnectionIds) || !belongsToReconnectedRuntime(tile))
       )
-      .map(tile => tile.storedSessionId)
+      .map(tileIdentity)
   )
 
-  sessionTileDelegate()?.invalidateRuntimeBindings?.(preservedStoredIds)
+  sessionTileDelegate()?.invalidateRuntimeBindings?.(preservedTileIdentities)
 
-  if (tiles.some(tile => tile.runtimeId && !preservedStoredIds.has(tile.storedSessionId))) {
-    $sessionTiles.set(tiles.map(tile => (preservedStoredIds.has(tile.storedSessionId) ? tile : toStored(tile))))
+  const invalidatedTiles = tiles.map((tile: SessionTile) =>
+    preservedTileIdentities.has(tileIdentity(tile))
+      ? tile
+      : {
+          ...toStored(tile),
+          ownerGeneration: (tile.ownerGeneration ?? 0) + 1
+        }
+  )
+
+  if (invalidatedTiles.some((tile: SessionTile, index: number) => tile !== tiles[index])) {
+    $sessionTiles.set(invalidatedTiles)
   }
 }
 
@@ -1197,16 +1395,22 @@ export function unbindTileRuntime(runtimeId: string) {
 // store's pane closers.
 // ---------------------------------------------------------------------------
 
+export interface SessionTileSlashOptions {
+  composerStorageScope?: string
+  fromQueue?: boolean
+  storedSessionId?: null | string
+}
+
 export interface SessionTileDelegate {
   /** Archive a stored session (the sidebar's archive, incl. tile cleanup). */
-  archiveSession(storedSessionId: string): Promise<void>
+  archiveSession(storedSessionId: string, ownerRoute?: SessionOwnerRoute): Promise<void>
   /** Branch a stored session into a new chat (the sidebar's branch). */
-  branchSession(storedSessionId: string): Promise<void>
+  branchSession(storedSessionId: string, ownerRoute?: SessionOwnerRoute): Promise<void>
   /** Delete a stored session (the sidebar's delete, incl. tile cleanup). */
-  deleteSession(storedSessionId: string): Promise<void>
+  deleteSession(storedSessionId: string, ownerRoute?: SessionOwnerRoute): Promise<void>
   /** Run a slash command against a tile's session (app-level effects — e.g.
    *  branch/handoff — act on the main surface, as they should). */
-  executeSlash(rawCommand: string, sessionId: string): Promise<void>
+  executeSlash(rawCommand: string, sessionId: string, options?: SessionTileSlashOptions): Promise<boolean>
   /** Interrupt a tile's running turn. */
   interruptSession(runtimeId: string): Promise<void>
   /** Drop the wiring cache's stored→runtime bindings. Called on gateway
@@ -1214,18 +1418,21 @@ export interface SessionTileDelegate {
    *  recorded before the reconnect is suspect — without this, `resumeTile`'s
    *  warm path re-binds tiles to dead runtime ids (the sleep/wake "empty
    *  right pane" bug). Bindings re-record from live post-reconnect events. */
-  invalidateRuntimeBindings?(preserveStoredSessionIds?: ReadonlySet<string>): void
+  invalidateRuntimeBindings?(preserveTileIdentities?: ReadonlySet<string>): void
   /** Bind a live runtime id for a stored session (resume without touching
    *  the main view). Returns the runtime id, or throws. */
-  resumeTile(storedSessionId: string): Promise<string>
+  resumeTile(storedSessionId: string, ownerGeneration?: number, ownerRoute?: SessionOwnerRoute): Promise<string>
   /** Retire one runtime's busy/awaiting claim through the wiring cache
    *  (updateSessionState), so cache, focused view, busyRef, and tile mirrors
    *  settle together. Returns false when the cache holds no busy state for
    *  it — the caller downgrades the mirror itself. Reconnect-time twin of
    *  invalidateRuntimeBindings (#93059). */
   retireBusyClaim?(runtimeId: string): boolean
-  /** Submit a prompt to a tile's live session. */
-  submitToSession(runtimeId: string, text: string): Promise<void>
+  /** Submit a prompt to a tile's live session. An exact owner captured by the
+   *  caller must survive async resume so duplicate stored ids route and recover
+   *  on the socket that minted the runtime. Ownerless calls keep the legacy
+   *  discovery path. */
+  submitToSession(runtimeId: string, text: string, ownerRoute?: SessionOwnerRoute): Promise<void>
   /** THE session-state write path — routes through the wiring cache so the
    *  cache, the primary view (when active), and every tile mirror agree. */
   updateSession(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState): ClientSessionState
@@ -1250,7 +1457,7 @@ export function sessionTileDelegate(): SessionTileDelegate | null {
  *  naming an absent pane falls back to append anyway (see insertAtGroup). Tiles
  *  not yet adopted sort after placed ones, stably. Returns `null` when nothing
  *  moves so callers can skip a needless persist. */
-export function orderTilesByTree<T extends { storedSessionId: string }>(
+export function orderTilesByTree<T extends Pick<SessionTile, 'ownerRoute' | 'storedSessionId'>>(
   tree: LayoutNode | null,
   tiles: readonly T[]
 ): null | T[] {
@@ -1279,7 +1486,7 @@ export function orderTilesByTree<T extends { storedSessionId: string }>(
   const rank = new Map(order.map((id, i) => [id, i]))
 
   const next = [...tiles].sort(
-    (a, b) => (rank.get(a.storedSessionId) ?? Infinity) - (rank.get(b.storedSessionId) ?? Infinity)
+    (a, b) => (rank.get(tileIdentity(a)) ?? Infinity) - (rank.get(tileIdentity(b)) ?? Infinity)
   )
 
   return next.some((t, i) => t !== tiles[i]) ? next : null
@@ -1317,29 +1524,49 @@ export function openSessionTile(
   // setSelectedStoredSessionId cleared unread, so tile-opened sessions kept
   // their green dot even while the user was reading them. Acks the persisted
   // watermark/marker too so a later list refresh doesn't repaint it.
-  markSessionRead(storedSessionId)
-  ackStoredSessionId(storedSessionId)
+  markSessionRead(storedSessionId, workspaceScope.ownerRoute)
+  ackStoredSessionId(storedSessionId, workspaceScope.ownerRoute)
 
-  if (workspaceScope.workspaceMode === 'sessions' && storedSessionId === $selectedStoredSessionId.get()) {
+  const requestedIdentity = sessionTileIdentity(storedSessionId, workspaceScope.ownerRoute)
+
+  const primaryOwner =
+    $primarySessionOwnerIntent.get()?.storedSessionId === storedSessionId
+      ? $primarySessionOwnerIntent.get()?.ownerRoute
+      : undefined
+
+  const mainOwnsRequestedSession = workspaceScope.ownerRoute
+    ? Boolean(
+        primaryOwner &&
+        primaryOwner.connectionId.trim() === workspaceScope.ownerRoute.connectionId.trim() &&
+        normalizeProfileKey(primaryOwner.profile) === normalizeProfileKey(workspaceScope.ownerRoute.profile)
+      )
+    : !primaryOwner
+
+  if (
+    workspaceScope.workspaceMode === 'sessions' &&
+    storedSessionId === $selectedStoredSessionId.get() &&
+    mainOwnsRequestedSession
+  ) {
     return
   }
 
   const dock = anchor ?? focusedSessionTabAnchor() ?? undefined
 
   const workspaceOwnerKey = workspaceScope.workspaceMode === 'bots' ? workspaceScope.workspaceOwnerKey : undefined
+  const existing = tileForIdentity(tiles, requestedIdentity)
 
-  if (!tiles.some(t => t.storedSessionId === storedSessionId)) {
+  if (!existing) {
     saveTiles([
       ...tiles,
       {
         anchor: dock,
         before,
         dir,
-        ownerRoute: workspaceScope.workspaceMode === 'bots' ? workspaceScope.ownerRoute : undefined,
+        ownerRoute: workspaceScope.ownerRoute,
         storedSessionId,
         workspaceMode: workspaceScope.workspaceMode,
         workspaceOwnerKey,
-        workspaceTabTitle: workspaceScope.workspaceMode === 'bots' ? workspaceScope.workspaceTabTitle : undefined
+        workspaceTabTitle: workspaceScope.workspaceTabTitle
       }
     ])
     // Adoption is async via the registry — order sync runs after the move path
@@ -1348,7 +1575,7 @@ export function openSessionTile(
     return
   }
 
-  setSessionTileWorkspaceScope(storedSessionId, workspaceScope)
+  setSessionTileWorkspaceScope(storedSessionId, workspaceScope, existing.ownerRoute)
 
   // Already open: relocate the existing pane to the drop target (pane-mirror
   // only docks on first adoption, so a re-drag must move the tree pane itself).
@@ -1356,8 +1583,12 @@ export function openSessionTile(
   const target = tree ? findGroupOfPane(tree, dock ?? 'workspace')?.id : null
 
   if (target) {
-    moveTreePane(`${TILE_PANE_PREFIX}${storedSessionId}`, { before: before ?? null, groupId: target, pos: dir })
-    patchSessionTile(storedSessionId, { anchor: dock, before: before ?? undefined, dir })
+    moveTreePane(sessionTilePaneId(existing.storedSessionId, existing.ownerRoute), {
+      before: before ?? null,
+      groupId: target,
+      pos: dir
+    })
+    patchSessionTile(storedSessionId, { anchor: dock, before: before ?? undefined, dir }, existing.ownerRoute)
     syncTileStripOrder()
   }
 }
@@ -1365,9 +1596,10 @@ export function openSessionTile(
 /** ⌘W on the MAIN tab: the next session tab stacked WITH the workspace, to
  *  shift into main. Walks the workspace group's strip from the workspace tab
  *  outward (the tab after it first, then wrapping to the ones before), and
- *  returns the first session tile's stored id. Null when the workspace has no
- *  session tab stacked beside it (⌘W then stays the no-op it was). */
-export function nextSessionTileForWorkspace(): null | string {
+ *  returns the exact tile so duplicate stored ids retain their owner route.
+ *  Null when the workspace has no session tab stacked beside it (⌘W then stays
+ *  the no-op it was). */
+export function nextSessionTileForWorkspace(): null | SessionTile {
   const tree = $layoutTree.get()
   const group = tree ? findGroupOfPane(tree, 'workspace') : null
 
@@ -1382,10 +1614,10 @@ export function nextSessionTileForWorkspace(): null | string {
 
   for (const paneId of ordered) {
     if (paneId.startsWith(TILE_PANE_PREFIX)) {
-      const storedSessionId = paneId.slice(TILE_PANE_PREFIX.length)
+      const tile = tileForIdentity(tiles, paneId.slice(TILE_PANE_PREFIX.length))
 
-      if (tiles.some(t => t.storedSessionId === storedSessionId)) {
-        return storedSessionId
+      if (tile) {
+        return tile
       }
     }
   }
@@ -1396,8 +1628,8 @@ export function nextSessionTileForWorkspace(): null | string {
   // as "closing a pane gave me a new session" (#88924). Promoting the tile
   // also collapses its zone, so Close is how a multi-pane layout shrinks.
   for (const tile of tiles) {
-    if (tree && findGroupOfPane(tree, `${TILE_PANE_PREFIX}${tile.storedSessionId}`)) {
-      return tile.storedSessionId
+    if (tree && findGroupOfPane(tree, sessionTilePaneId(tile.storedSessionId, tile.ownerRoute))) {
+      return tile
     }
   }
 
@@ -1412,12 +1644,36 @@ export function nextSessionTileForWorkspace(): null | string {
  *  Callers that own the router need the `'main'` vs `'tile'` distinction: a
  *  `'main'` hit only reaches the screen if the workspace pane is actually
  *  showing the chat, whereas a tile renders in its own pane regardless. */
+function tileMatchesWorkspaceScope(tile: SessionTile, scope: SessionTileWorkspaceScope): boolean {
+  if ((tile.workspaceMode ?? 'sessions') !== scope.workspaceMode) {
+    return false
+  }
+
+  if (scope.workspaceMode === 'bots' && tile.workspaceOwnerKey !== scope.workspaceOwnerKey) {
+    return false
+  }
+
+  if (!scope.ownerRoute) {
+    return !tile.ownerRoute
+  }
+
+  return Boolean(
+    tile.ownerRoute &&
+    tile.ownerRoute.connectionId.trim() === scope.ownerRoute.connectionId.trim() &&
+    normalizeProfileKey(tile.ownerRoute.profile) === normalizeProfileKey(scope.ownerRoute.profile)
+  )
+}
+
 export function focusOpenSession(
   storedSessionId: string,
   workspaceScope: SessionTileWorkspaceScope = { workspaceMode: 'sessions' }
 ): 'main' | 'tile' | null {
-  if ($sessionTiles.get().some(t => t.storedSessionId === storedSessionId)) {
-    const paneId = `${TILE_PANE_PREFIX}${storedSessionId}`
+  const tile = $sessionTiles
+    .get()
+    .find(t => t.storedSessionId === storedSessionId && tileMatchesWorkspaceScope(t, workspaceScope))
+
+  if (tile) {
+    const paneId = sessionTilePaneId(tile.storedSessionId, tile.ownerRoute)
     revealTreePane(paneId) // un-dismiss + adopt + front in its group
     const tree = $layoutTree.get()
     const group = tree ? findGroupOfPane(tree, paneId) : null
@@ -1431,7 +1687,24 @@ export function focusOpenSession(
 
   // Already the main session: front the workspace tab and drop tile focus so
   // the readouts + sidebar highlight come home (a no-op when main is focused).
-  if (workspaceScope.workspaceMode === 'sessions' && storedSessionId === $selectedStoredSessionId.get()) {
+  const primaryOwner =
+    $primarySessionOwnerIntent.get()?.storedSessionId === storedSessionId
+      ? $primarySessionOwnerIntent.get()?.ownerRoute
+      : undefined
+
+  const primaryMatchesScope = workspaceScope.ownerRoute
+    ? Boolean(
+        primaryOwner &&
+        primaryOwner.connectionId.trim() === workspaceScope.ownerRoute.connectionId.trim() &&
+        normalizeProfileKey(primaryOwner.profile) === normalizeProfileKey(workspaceScope.ownerRoute.profile)
+      )
+    : !primaryOwner
+
+  if (
+    workspaceScope.workspaceMode === 'sessions' &&
+    storedSessionId === $selectedStoredSessionId.get() &&
+    primaryMatchesScope
+  ) {
     revealTreePane('workspace')
     noteActiveTreeGroup(null)
 
@@ -1482,9 +1755,9 @@ export function reuseBlankDraftTile(
     return false
   }
 
-  discardSessionTile(tile.storedSessionId)
+  discardSessionTile(tile.storedSessionId, tile.ownerRoute)
   openSessionTile(storedSessionId, tile.dir, tile.anchor, tile.before, workspaceScope)
-  revealTreePane(`${TILE_PANE_PREFIX}${storedSessionId}`)
+  revealTreePane(sessionTilePaneId(storedSessionId, workspaceScope.ownerRoute))
 
   return true
 }
@@ -1495,14 +1768,16 @@ export function reuseBlankDraftTile(
 const closedTilesByProfile: Record<string, SessionTile[]> = {}
 const closedStack = (): SessionTile[] => (closedTilesByProfile[profileKey()] ??= [])
 
-export function closeSessionTile(storedSessionId: string) {
-  const tile = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)
+export function closeSessionTile(storedSessionId: string, ownerRoute?: SessionOwnerRoute) {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, ownerRoute)
+  const tile = tileForIdentity(tiles, identity)
 
   if (tile) {
     closedStack().push(toStored(tile))
   }
 
-  saveTiles($sessionTiles.get().filter(t => t.storedSessionId !== storedSessionId))
+  saveTiles($sessionTiles.get().filter(candidate => tileIdentity(candidate) !== identity))
 
   // A settled session may never publish again, so the publish-time eviction
   // in publishSessionState can't reach it — drop its cached state here. A
@@ -1533,7 +1808,11 @@ export function closeAllOpenSessionTiles(paneId: string): void {
 
   for (const id of panes) {
     if (id.startsWith(TILE_PANE_PREFIX)) {
-      closeSessionTile(id.slice(TILE_PANE_PREFIX.length))
+      const tile = tileForIdentity($sessionTiles.get(), id.slice(TILE_PANE_PREFIX.length))
+
+      if (tile) {
+        closeSessionTile(tile.storedSessionId, tile.ownerRoute)
+      }
     }
   }
 }
@@ -1542,14 +1821,16 @@ export function closeAllOpenSessionTiles(paneId: string): void {
  *  backend (resume 404s). Unlike close, it leaves no ⌘⇧T undo (resurrecting it
  *  would just 404 again) and evicts any cached state. This is what clears the
  *  "Session not found" resume spam from stale/cross-profile persisted tiles. */
-export function discardSessionTile(storedSessionId: string) {
-  const runtimeId = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)?.runtimeId
+export function discardSessionTile(storedSessionId: string, ownerRoute?: SessionOwnerRoute) {
+  const tiles = $sessionTiles.get()
+  const identity = resolveTileTargetIdentity(tiles, storedSessionId, ownerRoute)
+  const runtimeId = tileForIdentity(tiles, identity)?.runtimeId
 
   if (runtimeId) {
     dropSessionState(runtimeId)
   }
 
-  saveTiles($sessionTiles.get().filter(t => t.storedSessionId !== storedSessionId))
+  saveTiles(tiles.filter(tile => tileIdentity(tile) !== identity))
 }
 
 /** ⌘⇧T — reopen the most recently closed tab where it was, then focus it.
@@ -1566,12 +1847,18 @@ export function reopenLastClosedTile(): void {
       continue
     }
 
-    if (!$sessionTiles.get().some(t => t.storedSessionId === storedSessionId)) {
-      openSessionTile(storedSessionId, tile.dir, tile.anchor, tile.before, {
+    const identity = sessionTileIdentity(storedSessionId, tile.ownerRoute)
+
+    if (!tileForIdentity($sessionTiles.get(), identity)) {
+      const scope = {
+        ownerRoute: tile.ownerRoute,
         workspaceMode: tile.workspaceMode ?? 'sessions',
-        workspaceOwnerKey: tile.workspaceOwnerKey
-      })
-      focusOpenSession(storedSessionId)
+        workspaceOwnerKey: tile.workspaceOwnerKey,
+        workspaceTabTitle: tile.workspaceTabTitle
+      } satisfies SessionTileWorkspaceScope
+
+      openSessionTile(storedSessionId, tile.dir, tile.anchor, tile.before, scope)
+      focusOpenSession(storedSessionId, scope)
 
       return
     }
@@ -1591,12 +1878,12 @@ export function reopenLastClosedTile(): void {
 /** Stored id of the focused session (the interacted zone's tile, else the
  *  primary's selection). Null on a fresh draft. */
 export const $focusedStoredSessionId = computed(
-  [$activeTreeGroup, $layoutTree, $selectedStoredSessionId, $workspaceMode],
-  (groupId, tree, selected, workspaceMode) => {
+  [$activeTreeGroup, $layoutTree, $selectedStoredSessionId, $workspaceMode, $sessionTiles],
+  (groupId, tree, selected, workspaceMode, tiles) => {
     const active = groupId && tree ? findGroup(tree, groupId)?.active : undefined
 
     if (active?.startsWith(TILE_PANE_PREFIX)) {
-      return active.slice(TILE_PANE_PREFIX.length)
+      return tileForIdentity(tiles, active.slice(TILE_PANE_PREFIX.length))?.storedSessionId ?? selected
     }
 
     // The interaction tracker can point at sidebar CHROME while a chat still
@@ -1616,11 +1903,48 @@ export const $focusedStoredSessionId = computed(
       const mainActive = findGroupOfPane(tree, 'workspace')?.active
 
       if (mainActive?.startsWith(TILE_PANE_PREFIX)) {
-        return mainActive.slice(TILE_PANE_PREFIX.length)
+        return tileForIdentity(tiles, mainActive.slice(TILE_PANE_PREFIX.length))?.storedSessionId ?? selected
       }
     }
 
     return selected
+  }
+)
+
+/** Exact rendered-row identity of the focused surface. The pane id carries
+ * only a durable session id, so its tile/primary owner route supplies the
+ * connection qualifier needed when two sources expose the same profile+id. */
+export const $focusedSessionRowIdentity = computed(
+  [
+    $activeTreeGroup,
+    $layoutTree,
+    $selectedStoredSessionId,
+    $primarySessionOwnerIntent,
+    $sessionTiles,
+    $sessions,
+    $cronSessions,
+    $messagingSessions
+  ],
+  (groupId, tree, selected, primaryOwnerIntent, tiles, sessions, cronSessions, messagingSessions) => {
+    const active = groupId && tree ? findGroup(tree, groupId)?.active : undefined
+
+    const focusedTile = active?.startsWith(TILE_PANE_PREFIX)
+      ? tileForIdentity(tiles, active.slice(TILE_PANE_PREFIX.length))
+      : undefined
+
+    const storedSessionId = focusedTile?.storedSessionId ?? selected
+
+    if (!storedSessionId) {
+      return null
+    }
+
+    const ownerRoute = focusedTile
+      ? focusedTile.ownerRoute
+      : primaryOwnerIntent?.storedSessionId === storedSessionId
+        ? primaryOwnerIntent.ownerRoute
+        : getSessionOwnerHint(storedSessionId)
+
+    return sessionRowIdentityForOwner([...sessions, ...cronSessions, ...messagingSessions], storedSessionId, ownerRoute)
   }
 )
 
@@ -1633,13 +1957,46 @@ export const $openStoredSessionIds = computed(
   (selected, tiles) => new Set([...(selected ? [selected] : []), ...tiles.map(t => t.storedSessionId)])
 )
 
+/** Open surfaces keyed by the same owner-qualified row identity React and DnD
+ * use. A bare stored id cannot distinguish duplicate rows on two connections. */
+export const $openSessionRowIdentities = computed(
+  [$selectedStoredSessionId, $primarySessionOwnerIntent, $sessionTiles, $sessions, $cronSessions, $messagingSessions],
+  (selected, primaryOwnerIntent, tiles, sessions, cronSessions, messagingSessions) => {
+    const rows = [...sessions, ...cronSessions, ...messagingSessions]
+    const identities = new Set<string>()
+
+    const add = (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => {
+      const identity = sessionRowIdentityForOwner(rows, storedSessionId, ownerRoute)
+
+      if (identity) {
+        identities.add(identity)
+      }
+    }
+
+    if (selected) {
+      const ownerRoute =
+        primaryOwnerIntent?.storedSessionId === selected ? primaryOwnerIntent.ownerRoute : getSessionOwnerHint(selected)
+
+      add(selected, ownerRoute)
+    }
+
+    for (const tile of tiles) {
+      add(tile.storedSessionId, tile.ownerRoute)
+    }
+
+    return identities
+  }
+)
+
 /** Live runtime id of the focused session (a tile's bound runtime, else the
  *  primary's active session). */
 export const $focusedRuntimeId = computed(
-  [$focusedStoredSessionId, $selectedStoredSessionId, $activeSessionId, $sessionTiles],
-  (focused, selected, primaryRuntime, tiles) => {
-    if (focused && focused !== selected) {
-      return tiles.find(t => t.storedSessionId === focused)?.runtimeId ?? null
+  [$activeTreeGroup, $layoutTree, $activeSessionId, $sessionTiles],
+  (groupId, tree, primaryRuntime, tiles) => {
+    const active = groupId && tree ? findGroup(tree, groupId)?.active : undefined
+
+    if (active?.startsWith(TILE_PANE_PREFIX)) {
+      return tileForIdentity(tiles, active.slice(TILE_PANE_PREFIX.length))?.runtimeId ?? null
     }
 
     return primaryRuntime
@@ -1659,16 +2016,48 @@ export const selectionHomesToWorkspace = (selected: null | string, tiles: readon
   !(selected && tiles.some(t => t.storedSessionId === selected))
 
 // Bringing a finished session to the front clears its green dot. Keyed on the
-// FOCUSED session, not the selected one: a tile is never $selectedStoredSessionId,
-// and a tile tab click goes through activateTreePane rather than focusOpenSession,
-// so this is the one hook that catches every way a tile reaches the front.
+// FOCUSED exact row, not the selected raw id: a tile is never
+// $selectedStoredSessionId, and same-id twins on two owners must still emit a
+// focus edge when the active pane moves between them.
+function focusedSessionReadTarget(): null | { ownerRoute?: SessionOwnerRoute; storedSessionId: string } {
+  const groupId = $activeTreeGroup.get()
+  const tree = $layoutTree.get()
+  const active = groupId && tree ? findGroup(tree, groupId)?.active : undefined
+
+  const focusedTile = active?.startsWith(TILE_PANE_PREFIX)
+    ? tileForIdentity($sessionTiles.get(), active.slice(TILE_PANE_PREFIX.length))
+    : undefined
+
+  const storedSessionId = focusedTile?.storedSessionId ?? $selectedStoredSessionId.get()
+
+  if (!storedSessionId) {
+    return null
+  }
+
+  const primaryOwnerIntent = $primarySessionOwnerIntent.get()
+
+  const ownerRoute = focusedTile
+    ? focusedTile.ownerRoute
+    : primaryOwnerIntent?.storedSessionId === storedSessionId
+      ? primaryOwnerIntent.ownerRoute
+      : getSessionOwnerHint(storedSessionId)
+
+  return { ownerRoute, storedSessionId }
+}
+
 // Clears the whole conversation family (markSessionRead) AND acks the
 // persisted watermark/marker (ackStoredSessionId) so the next list refresh
 // doesn't repaint the dot the user just cleared by looking at it.
-$focusedStoredSessionId.listen(focused => {
-  if (focused) {
-    markSessionRead(focused)
-    ackStoredSessionId(focused)
+$focusedSessionRowIdentity.listen(focusedIdentity => {
+  if (!focusedIdentity) {
+    return
+  }
+
+  const target = focusedSessionReadTarget()
+
+  if (target) {
+    markSessionRead(target.storedSessionId, target.ownerRoute)
+    ackStoredSessionId(target.storedSessionId, target.ownerRoute)
   }
 })
 

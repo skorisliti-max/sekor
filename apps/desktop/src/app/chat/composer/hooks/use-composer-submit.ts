@@ -4,9 +4,17 @@ import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { SLASH_COMMAND_RE } from '@/lib/chat-runtime'
 import { triggerHaptic } from '@/lib/haptics'
 import { hasClarifyRequest, skipClarifyRequest } from '@/store/clarify'
-import { clearSessionDraft, type ComposerAttachment } from '@/store/composer'
+import {
+  clearSessionDraftIfMatches,
+  clearSessionDraftIfRevision,
+  type ComposerAttachment,
+  reloadPersistedDrafts,
+  sessionDraftRevision
+} from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
 import { enqueueQueuedPrompt, type QueuedPromptEntry } from '@/store/composer-queue'
+import { resolveComposerStorageScopeKey } from '@/store/composer-storage-migration'
+import { decodeComposerStorageScopeKey } from '@/store/composer-storage-scope'
 import { hasMcpSetupRequest, skipMcpSetupRequest } from '@/store/mcp-setup'
 import { hasBlockingPromptRequest } from '@/store/prompts'
 
@@ -18,6 +26,7 @@ import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
 interface UseComposerSubmitArgs {
+  actionsDisabled: boolean
   activeQueueSessionKey: string | null
   activeQueueSessionKeyRef: RefObject<string | null>
   attachments: ComposerAttachment[]
@@ -41,6 +50,7 @@ interface UseComposerSubmitArgs {
   sessionId: string | null | undefined
   setComposerText: (value: string) => void
   stashAt: (scope: string | null, text?: string, attachments?: ComposerAttachment[]) => void
+  submitScopeKey: string | null
 }
 
 /**
@@ -53,6 +63,7 @@ interface UseComposerSubmitArgs {
  * external-submit listener ref.
  */
 export function useComposerSubmit({
+  actionsDisabled,
   activeQueueSessionKey,
   activeQueueSessionKeyRef,
   attachments,
@@ -75,7 +86,8 @@ export function useComposerSubmit({
   queuedPrompts,
   sessionId,
   setComposerText,
-  stashAt
+  stashAt,
+  submitScopeKey
 }: UseComposerSubmitArgs) {
   const paneVisible = usePaneVisible()
   const scope = useComposerScope()
@@ -83,25 +95,97 @@ export function useComposerSubmit({
 
   // Shared send primitive: fire onSubmit, and if the gateway rejects (accepted
   // === false) or throws, re-load + re-stash the draft so the words survive.
-  const dispatchSubmit = (text: string, attachments?: ComposerAttachment[], displayKind?: 'hidden') => {
+  const dispatchSubmit = (
+    text: string,
+    attachments?: ComposerAttachment[],
+    displayKind?: 'hidden',
+    clearSubmittedDraft = true
+  ) => {
     const submittedScope = activeQueueSessionKeyRef.current
     const submittedAttachments = attachments ?? []
 
+    const clearedRevision = clearSubmittedDraft
+      ? clearSessionDraftIfMatches(submittedScope, text, submittedAttachments)
+      : null
+
+    const submittedRevision = clearedRevision ?? sessionDraftRevision(submittedScope)
+
     const restore = () => {
-      loadIntoComposer(text, submittedAttachments)
+      if (!clearSubmittedDraft) {
+        return
+      }
+
+      // Storage events are asynchronous across BrowserWindows. Pull the shared
+      // text snapshot synchronously before comparing revisions so a rejection
+      // cannot overwrite a newer draft written by another window.
+      reloadPersistedDrafts()
+
+      const restoreScope =
+        typeof submittedScope === 'string' ? resolveComposerStorageScopeKey(submittedScope) : submittedScope
+
+      if (clearedRevision === null) {
+        enqueueQueuedPrompt(restoreScope, { attachments: submittedAttachments, text })
+
+        return
+      }
+
+      const visibleScopeIsSubmitted = activeQueueSessionKeyRef.current === restoreScope
+
+      const visibleDraftChanged =
+        visibleScopeIsSubmitted && (draftRef.current.length > 0 || scope.attachments.$attachments.get().length > 0)
+
+      const submittedRevisionChanged = sessionDraftRevision(submittedScope) !== submittedRevision
+
+      if (visibleDraftChanged || submittedRevisionChanged) {
+        enqueueQueuedPrompt(restoreScope, { attachments: submittedAttachments, text })
+
+        return
+      }
+
+      // The mounted composer may now be showing another route. Preserve the
+      // rejected payload in A's stash, but never paint it over B's visible
+      // editor or attachments after a session switch.
+      if (visibleScopeIsSubmitted) {
+        loadIntoComposer(text, submittedAttachments)
+      }
+
       // Use the scope captured at dispatch, not whatever session is focused
       // now — the gateway can reject well after the user has switched away,
       // and re-stashing into the currently-focused session would overwrite
       // its draft with the rejected text from a different session (#54527).
-      stashAt(submittedScope, text, submittedAttachments)
+      stashAt(restoreScope, text, submittedAttachments)
     }
+
+    const composerStorageScope =
+      typeof submittedScope === 'string' && decodeComposerStorageScopeKey(submittedScope)?.format === 'canonical'
+        ? submittedScope
+        : undefined
 
     void Promise.resolve(
       attachments
-        ? onSubmit(text, { attachments, composerScope: submittedScope, ...(displayKind ? { displayKind } : {}) })
-        : onSubmit(text, { composerScope: submittedScope, ...(displayKind ? { displayKind } : {}) })
+        ? onSubmit(text, {
+            attachments,
+            composerScope: submitScopeKey,
+            ...(composerStorageScope ? { composerStorageScope } : {}),
+            ...(displayKind ? { displayKind } : {})
+          })
+        : onSubmit(text, {
+            composerScope: submitScopeKey,
+            ...(composerStorageScope ? { composerStorageScope } : {}),
+            ...(displayKind ? { displayKind } : {})
+          })
     )
-      .then(accepted => void (accepted === false ? restore() : clearSessionDraft(submittedScope)))
+      .then(accepted => {
+        if (accepted === false) {
+          restore()
+        } else if (clearSubmittedDraft && clearedRevision !== null) {
+          // Acceptance settles against the same shared snapshot as rejection:
+          // a peer BrowserWindow may have replaced the draft before its async
+          // storage event reaches this renderer.
+          reloadPersistedDrafts()
+          clearSessionDraftIfRevision(submittedScope, submittedRevision)
+        }
+      })
       .catch(restore)
   }
 
@@ -110,7 +194,10 @@ export function useComposerSubmit({
   // and the exact visible surface captured at click time — every tile stays
   // mounted, and a session can be rendered in more than one pane.
   const dispatchSubmitRef = useRef(dispatchSubmit)
-  dispatchSubmitRef.current = dispatchSubmit
+
+  useLayoutEffect(() => {
+    dispatchSubmitRef.current = dispatchSubmit
+  })
 
   useLayoutEffect(
     () =>
@@ -120,16 +207,17 @@ export function useComposerSubmit({
           surfaceId !== null &&
           requestedSurfaceId === surfaceId &&
           paneVisible &&
-          !inputDisabled
+          !inputDisabled &&
+          !actionsDisabled
         ) {
-          dispatchSubmitRef.current(text, undefined, displayKind)
+          dispatchSubmitRef.current(text, undefined, displayKind, false)
         }
       }),
-    [inputDisabled, paneVisible, scope.target, surfaceId]
+    [actionsDisabled, inputDisabled, paneVisible, scope.target, surfaceId]
   )
 
   const submitDraft = () => {
-    if (disabled) {
+    if (disabled || actionsDisabled) {
       return
     }
 
@@ -241,7 +329,7 @@ export function useComposerSubmit({
 
     // Guard on live editor state, not the render-lagged `canSteer`: a redirect
     // fired on a fast Enter must not be dropped because state hasn't synced.
-    if (!onSteer || !text || attachments.length > 0 || SLASH_COMMAND_RE.test(text)) {
+    if (actionsDisabled || !onSteer || !text || attachments.length > 0 || SLASH_COMMAND_RE.test(text)) {
       return
     }
 
@@ -256,7 +344,7 @@ export function useComposerSubmit({
   }
 
   const queueDraft = () => {
-    if (disabled || !busy) {
+    if (disabled || actionsDisabled || !busy) {
       return
     }
 

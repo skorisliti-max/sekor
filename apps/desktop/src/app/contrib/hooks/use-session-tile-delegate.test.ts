@@ -3,7 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesModule from '@/hermes'
 import { setSessionOwnerHint, setSessions } from '@/store/session'
-import { sessionTileDelegate } from '@/store/session-states'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
+import {
+  $sessionTiles,
+  sessionTileDelegate,
+  sessionTileIdentity,
+  sessionTileOwnerGeneration,
+  setSessionTileWorkspaceScope
+} from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
 import { useSessionTileDelegate } from './use-session-tile-delegate'
@@ -14,12 +21,13 @@ vi.mock('@/hermes', async importActual => ({
 }))
 vi.mock('@/store/gateway', async importActual => ({
   ...(await importActual<Record<string, unknown>>()),
+  retainGatewayForSessionTurn: vi.fn(async () => vi.fn()),
   requestGatewayForAgent: vi.fn(),
   requestGatewayForProfile: vi.fn()
 }))
 
 const { getLatestSessionMessages } = await import('@/hermes')
-const { requestGatewayForAgent, requestGatewayForProfile } = await import('@/store/gateway')
+const { requestGatewayForAgent, requestGatewayForProfile, retainGatewayForSessionTurn } = await import('@/store/gateway')
 
 const row = (over: Partial<SessionInfo>): SessionInfo =>
   ({
@@ -42,6 +50,9 @@ const row = (over: Partial<SessionInfo>): SessionInfo =>
 function renderTile(
   requestGateway: ReturnType<typeof vi.fn>,
   refs?: {
+    archiveSession?: (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => Promise<unknown>
+    branchStoredSession?: (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => Promise<unknown>
+    removeSession?: (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => Promise<unknown>
     runtimeIdByStoredSessionIdRef?: { current: Map<string, string> }
     sessionStateByRuntimeIdRef?: { current: Map<string, unknown> }
     updateSessionState?: ReturnType<typeof vi.fn>
@@ -49,10 +60,10 @@ function renderTile(
 ) {
   renderHook(() =>
     useSessionTileDelegate({
-      archiveSession: vi.fn(async () => undefined),
-      branchStoredSession: vi.fn(async () => undefined),
+      archiveSession: refs?.archiveSession ?? vi.fn(async () => undefined),
+      branchStoredSession: refs?.branchStoredSession ?? vi.fn(async () => undefined),
       executeSlashCommand: vi.fn(async () => undefined) as never,
-      removeSession: vi.fn(async () => undefined),
+      removeSession: refs?.removeSession ?? vi.fn(async () => undefined),
       requestGateway: requestGateway as never,
       runtimeIdByStoredSessionIdRef: (refs?.runtimeIdByStoredSessionIdRef ?? { current: new Map() }) as never,
       sessionStateByRuntimeIdRef: (refs?.sessionStateByRuntimeIdRef ?? { current: new Map() }) as never,
@@ -61,14 +72,43 @@ function renderTile(
   )
 }
 
+describe('useSessionTileDelegate deleteSession', () => {
+  it('threads the tab captured owner route through archive and branch', async () => {
+    const archiveSession = vi.fn(async () => undefined)
+    const branchStoredSession = vi.fn(async () => undefined)
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    renderTile(vi.fn(), { archiveSession, branchStoredSession })
+    await sessionTileDelegate()!.archiveSession('duplicate-id', ownerRoute)
+    await sessionTileDelegate()!.branchSession('duplicate-id', ownerRoute)
+
+    expect(archiveSession).toHaveBeenCalledWith('duplicate-id', ownerRoute)
+    expect(branchStoredSession).toHaveBeenCalledWith('duplicate-id', ownerRoute)
+  })
+
+  it('threads the tab captured owner route through to removeSession', async () => {
+    const removeSession = vi.fn(async () => undefined)
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    renderTile(vi.fn(), { removeSession })
+    await sessionTileDelegate()!.deleteSession('duplicate-id', ownerRoute)
+
+    expect(removeSession).toHaveBeenCalledWith('duplicate-id', ownerRoute)
+  })
+})
+
 describe('useSessionTileDelegate resumeTile', () => {
   beforeEach(() => {
     setSessions([])
+    $sessionTiles.set([])
     vi.mocked(getLatestSessionMessages).mockClear()
+    vi.mocked(requestGatewayForAgent).mockReset()
+    vi.mocked(requestGatewayForProfile).mockReset()
   })
 
   afterEach(() => {
     setSessions([])
+    $sessionTiles.set([])
   })
 
   it('carries the owning profile into a cold tile resume so it cannot fork profiles', async () => {
@@ -180,6 +220,69 @@ describe('useSessionTileDelegate resumeTile', () => {
     expect(ambientRequest).not.toHaveBeenCalled()
   })
 
+  it('does not publish owner A after the tile is re-homed to owner B', async () => {
+    const storedSessionId = 'stored-rehome'
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    let finishOwnerA!: (value: { session_id: string }) => void
+
+    $sessionTiles.set([{ ownerRoute: ownerA, storedSessionId }])
+    const generationA = sessionTileOwnerGeneration(storedSessionId, ownerA)
+    const updateSessionState = vi.fn()
+
+    vi.mocked(requestGatewayForAgent).mockReturnValueOnce(
+      new Promise(resolve => {
+        finishOwnerA = resolve
+      })
+    )
+    renderTile(vi.fn(), { updateSessionState })
+    const resumed = sessionTileDelegate()!.resumeTile(storedSessionId, generationA, ownerA)
+
+    setSessionTileWorkspaceScope(storedSessionId, { ownerRoute: ownerB, workspaceMode: 'sessions' }, ownerA)
+    finishOwnerA({ session_id: 'runtime-owner-a' })
+
+    await expect(resumed).resolves.toBe('runtime-owner-a')
+    expect(updateSessionState).not.toHaveBeenCalled()
+    expect($sessionTiles.get()[0]).toMatchObject({ ownerRoute: ownerB })
+  })
+
+  it('starts a distinct owner B resume while owner A has the same stored id in flight', async () => {
+    const storedSessionId = 'stored-owner-twin'
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const updateSessionState = vi.fn()
+
+    vi.mocked(requestGatewayForAgent).mockImplementation(
+      async connectionId =>
+        ({
+          session_id: connectionId === 'source-a' ? 'runtime-owner-a' : 'runtime-owner-b'
+        }) as never
+    )
+    $sessionTiles.set([
+      { ownerRoute: ownerA, storedSessionId },
+      { ownerRoute: ownerB, storedSessionId }
+    ])
+    renderTile(vi.fn(), { updateSessionState })
+
+    const resumedA = sessionTileDelegate()!.resumeTile(
+      storedSessionId,
+      sessionTileOwnerGeneration(storedSessionId, ownerA),
+      ownerA
+    )
+
+    const resumedB = sessionTileDelegate()!.resumeTile(
+      storedSessionId,
+      sessionTileOwnerGeneration(storedSessionId, ownerB),
+      ownerB
+    )
+
+    await expect(Promise.all([resumedA, resumedB])).resolves.toEqual(['runtime-owner-a', 'runtime-owner-b'])
+    expect(requestGatewayForAgent).toHaveBeenCalledTimes(2)
+    expect(updateSessionState).toHaveBeenCalledTimes(2)
+    expect(updateSessionState).toHaveBeenCalledWith('runtime-owner-a', expect.any(Function), storedSessionId)
+    expect(updateSessionState).toHaveBeenCalledWith('runtime-owner-b', expect.any(Function), storedSessionId)
+  })
+
   it('reuses a warm binding that still carries a transcript', async () => {
     const stateA = { busy: false, messages: [{ id: 'm1' }], storedSessionId: 'stored-a' }
     const runtimeIdByStoredSessionIdRef = { current: new Map([['stored-a', 'runtime-a']]) }
@@ -250,6 +353,43 @@ describe('useSessionTileDelegate resumeTile', () => {
     expect(next.fast).toBe(true)
   })
 
+  it('preserves a duplicate-id cache binding only for its exact owner identity', async () => {
+    const storedSessionId = 'shared-reconnect-cache'
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const runtimeIdByStoredSessionIdRef = { current: new Map<string, string>() }
+    const sessionStateByRuntimeIdRef = { current: new Map<string, unknown>() }
+
+    const updateSessionState = vi.fn((runtimeId: string, _updater: unknown, storedId?: string) => {
+      if (storedId) {
+        runtimeIdByStoredSessionIdRef.current.set(storedId, runtimeId)
+      }
+    })
+
+    $sessionTiles.set([
+      { ownerRoute: ownerA, storedSessionId },
+      { ownerRoute: ownerB, storedSessionId }
+    ])
+    vi.mocked(requestGatewayForAgent).mockResolvedValueOnce({ session_id: 'runtime-b' } as never)
+    renderTile(
+      vi.fn(async () => ({}) as never),
+      {
+        runtimeIdByStoredSessionIdRef,
+        sessionStateByRuntimeIdRef,
+        updateSessionState
+      }
+    )
+
+    await sessionTileDelegate()!.resumeTile(
+      storedSessionId,
+      sessionTileOwnerGeneration(storedSessionId, ownerB),
+      ownerB
+    )
+    sessionTileDelegate()!.invalidateRuntimeBindings!(new Set([sessionTileIdentity(storedSessionId, ownerB)]))
+
+    expect(runtimeIdByStoredSessionIdRef.current.get(storedSessionId)).toBe('runtime-b')
+  })
+
   it('invalidateRuntimeBindings clears the stored→runtime map so tiles re-resume after reconnect', async () => {
     setSessions([row({ id: 'stored-c', profile: 'default' })])
 
@@ -270,6 +410,82 @@ describe('useSessionTileDelegate resumeTile', () => {
     // The next resume goes cold instead of reusing the dead binding.
     const runtimeId = await sessionTileDelegate()!.resumeTile('stored-c')
     expect(runtimeId).toBe('runtime-fresh')
+  })
+})
+
+describe('useSessionTileDelegate submitToSession', () => {
+  beforeEach(() => {
+    setSessions([])
+    $sessionTiles.set([])
+    vi.mocked(requestGatewayForAgent).mockReset()
+    vi.mocked(retainGatewayForSessionTurn).mockClear()
+  })
+
+  afterEach(() => {
+    setSessions([])
+    $sessionTiles.set([])
+  })
+
+  it('routes a duplicate-id Quick Entry submit and its recovery through the captured exact owner', async () => {
+    const storedSessionId = 'shared-quick-entry'
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const ambientRequest = vi.fn(async () => ({ status: 'streaming' }) as never)
+
+    const sessionStateByRuntimeIdRef = {
+      current: new Map([['runtime-owner-b', { storedSessionId }]])
+    }
+
+    setSessions([
+      row({ connection_id: 'source-a', id: storedSessionId, profile: 'worker' }),
+      row({ connection_id: 'source-b', id: storedSessionId, profile: 'worker' })
+    ])
+    $sessionTiles.set([
+      { ownerRoute: ownerA, storedSessionId },
+      { ownerRoute: ownerB, storedSessionId }
+    ])
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method, params) => {
+      if (method === 'prompt.submit' && params?.session_id === 'runtime-owner-b') {
+        throw new Error('session not found')
+      }
+
+      if (method === 'session.resume') {
+        return { session_id: 'runtime-owner-b-recovered' } as never
+      }
+
+      return { status: 'streaming' } as never
+    })
+    renderTile(ambientRequest, { sessionStateByRuntimeIdRef })
+
+    await sessionTileDelegate()!.submitToSession('runtime-owner-b', 'owner B only', ownerB)
+
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(
+      1,
+      'source-b',
+      'worker',
+      'prompt.submit',
+      { session_id: 'runtime-owner-b', text: 'owner B only' },
+      expect.any(Number),
+      undefined
+    )
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, 'source-b', 'worker', 'session.resume', {
+      omit_messages: true,
+      profile: 'worker',
+      session_id: storedSessionId,
+      source: 'desktop'
+    })
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(
+      3,
+      'source-b',
+      'worker',
+      'prompt.submit',
+      { session_id: 'runtime-owner-b-recovered', text: 'owner B only' },
+      expect.any(Number),
+      undefined
+    )
+    expect(retainGatewayForSessionTurn).toHaveBeenNthCalledWith(1, 'source-b', 'worker', 'runtime-owner-b')
+    expect(retainGatewayForSessionTurn).toHaveBeenNthCalledWith(2, 'source-b', 'worker', 'runtime-owner-b-recovered')
+    expect(ambientRequest).not.toHaveBeenCalled()
   })
 })
 

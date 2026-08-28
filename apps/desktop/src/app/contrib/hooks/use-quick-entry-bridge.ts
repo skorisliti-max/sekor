@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 
+import { notifyError } from '@/store/notifications'
 import {
   initQuickEntryBridge,
   QUICK_TARGET_CURRENT,
@@ -8,8 +9,10 @@ import {
   setQuickEntrySubmitHandler
 } from '@/store/quick-entry'
 import { $gatewayState, $sessions } from '@/store/session'
-import { sessionTileDelegate } from '@/store/session-states'
+import { $sessionTiles, sessionTileDelegate, sessionTileIdentity } from '@/store/session-states'
 import { isAuxiliaryWindow } from '@/store/windows'
+
+import { sessionRowOwnerRoute } from '../../chat/session-row-owner'
 
 interface QuickEntryBridgeParams {
   startFreshSessionDraft: () => void
@@ -21,14 +24,29 @@ interface QuickEntryBridgeParams {
 const QUICK_ENTRY_SESSION_OPTIONS = 5
 
 function sessionOptions(): QuickEntrySessionOption[] {
+  const tiles = $sessionTiles.get()
+
   return $sessions
     .get()
     .filter(session => !session.archived)
     .slice(0, QUICK_ENTRY_SESSION_OPTIONS)
-    .map(session => ({
-      id: session.id,
-      title: session.title?.trim() || session.preview?.trim() || session.id
-    }))
+    .map(session => {
+      const rowOwnerRoute = sessionRowOwnerRoute(session)
+      const target = sessionTileIdentity(session.id, rowOwnerRoute)
+
+      const tile = tiles.find(
+        candidate => sessionTileIdentity(candidate.storedSessionId, candidate.ownerRoute) === target
+      )
+
+      const ownerRoute = tile?.ownerRoute ?? rowOwnerRoute
+
+      return {
+        id: session.id,
+        ...(tile ? { ownerGeneration: tile.ownerGeneration ?? 0 } : {}),
+        ...(ownerRoute ? { ownerRoute, target } : {}),
+        title: session.title?.trim() || session.preview?.trim() || session.id
+      }
+    })
 }
 
 /**
@@ -61,7 +79,7 @@ export function useQuickEntryBridge({ startFreshSessionDraft, submitText }: Quic
       return
     }
 
-    setQuickEntrySubmitHandler(({ target, text }) => {
+    setQuickEntrySubmitHandler(({ session, target, text }) => {
       if (target === QUICK_TARGET_NEW) {
         // Same as the user clicking New Chat and typing: fresh draft, then the
         // normal submit creates the backend session.
@@ -77,11 +95,41 @@ export function useQuickEntryBridge({ startFreshSessionDraft, submitText }: Quic
         const delegate = sessionTileDelegate()
 
         if (delegate) {
-          void delegate
-            .resumeTile(target)
-            .then(runtimeId => delegate.submitToSession(runtimeId, text))
-            // A dead/undeliverable target must not swallow the prompt.
-            .catch(() => void submitTextRef.current(text))
+          const storedSessionId = session?.id || target
+
+          const resume = session
+            ? delegate.resumeTile(storedSessionId, session.ownerGeneration, session.ownerRoute)
+            : delegate.resumeTile(storedSessionId)
+
+          void resume
+            .then(runtimeId =>
+              session?.ownerRoute
+                ? delegate.submitToSession(runtimeId, text, session.ownerRoute)
+                : delegate.submitToSession(runtimeId, text)
+            )
+            .catch(error => {
+              // Exact picked metadata is an authority boundary: redirecting its
+              // prompt into whichever ambient composer happens to be selected
+              // can send private text to the wrong backend/session. Surface the
+              // failed handoff instead. Keep the legacy metadata-free fallback
+              // for old quick windows whose raw-id payload cannot name a target.
+              if (session) {
+                notifyError(error, 'Quick Entry could not reach the selected session')
+
+                return
+              }
+
+              void submitTextRef.current(text)
+            })
+
+          return
+        }
+
+        if (session) {
+          notifyError(
+            new Error('Quick Entry background session bridge is unavailable'),
+            'Quick Entry could not reach the selected session'
+          )
 
           return
         }
@@ -119,10 +167,12 @@ export function useQuickEntryBridge({ startFreshSessionDraft, submitText }: Quic
 
     const offGateway = $gatewayState.listen(push)
     const offSessions = $sessions.listen(push)
+    const offTiles = $sessionTiles.listen(push)
 
     return () => {
       offGateway()
       offSessions()
+      offTiles()
     }
   }, [])
 }

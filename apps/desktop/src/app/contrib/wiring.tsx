@@ -42,6 +42,7 @@ import { playWakeSound } from '@/lib/wake-sound'
 import { $billingSettingsRequest } from '@/store/billing-block'
 import { $desktopBoot } from '@/store/boot'
 import { requestVoiceConversationStart } from '@/store/composer'
+import { migrateComposerStorageScope } from '@/store/composer-storage-migration'
 import { $activeConnectionId } from '@/store/connections'
 import { $cronReviewRequest, setCronFocusJobId } from '@/store/cron'
 import { $pinnedSessionIds, pinSession, restoreWorktree, unpinSession } from '@/store/layout'
@@ -66,6 +67,7 @@ import {
   $gatewayState,
   $messages,
   $messagingSessions,
+  $primarySessionOwnerIntent,
   $resumeExhaustedSessionId,
   $resumeFailedSessionId,
   $selectedStoredSessionId,
@@ -86,6 +88,7 @@ import { useSkinCommand } from '@/themes/use-skin-command'
 import { closeWorkspaceTab } from '../chat/close-tab'
 import { requestComposerInsert } from '../chat/composer/focus'
 import { useComposerActions } from '../chat/hooks/use-composer-actions'
+import { sessionRowOwnerRoute } from '../chat/session-row-owner'
 import { CommandPalette } from '../command-palette'
 import { triggerAndRefreshCronJobs } from '../cron/cron-actions'
 import { useGatewayBoot } from '../gateway/hooks/use-gateway-boot'
@@ -105,7 +108,6 @@ import {
   CRON_ROUTE,
   navigateToWorkspacePage,
   routeSessionId,
-  sessionRoute,
   SETTINGS_ROUTE,
   syncWorkspaceRoute
 } from '../routes'
@@ -119,6 +121,7 @@ import { useMessageStream } from '../session/hooks/use-message-stream'
 import { useModelControls } from '../session/hooks/use-model-controls'
 import { usePreviewRouting } from '../session/hooks/use-preview-routing'
 import { usePromptActions } from '../session/hooks/use-prompt-actions'
+import type { ComposerSessionCreatedForSend } from '../session/hooks/use-prompt-actions/utils'
 import { useRouteResume } from '../session/hooks/use-route-resume'
 import { useSessionActions } from '../session/hooks/use-session-actions'
 import { useSessionListActions } from '../session/hooks/use-session-list-actions'
@@ -226,6 +229,12 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const sessions = useStore($sessions)
   const activeConnectionId = useStore($activeConnectionId)
   const activeGatewayProfile = useStore($activeGatewayProfile)
+
+  const backgroundQueueOwner = useMemo(
+    () => ({ connectionId: activeConnectionId?.trim() || 'local', profile: activeGatewayProfile }),
+    [activeConnectionId, activeGatewayProfile]
+  )
+
   const profileScope = useStore($profileScope)
   const boot = useStore($desktopBoot)
 
@@ -592,7 +601,12 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     }
   }, [startSessionInWorkspace, startWorkSessionRequest])
 
-  const composer = useComposerActions({ activeSessionId, currentCwd, requestGateway })
+  const composer = useComposerActions({
+    activeSessionId,
+    composerScopeKey: `${gatewayScope}\0${routedSessionId ?? routeToken}`,
+    currentCwd,
+    requestGateway
+  })
 
   const branchInNewChat = useCallback(
     async (messageId?: string) => {
@@ -608,6 +622,10 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   )
 
   const handleSkinCommand = useSkinCommand()
+
+  const handleSessionCreatedForSend = useCallback(({ fromScopeKey, toScopeKey }: ComposerSessionCreatedForSend) => {
+    migrateComposerStorageScope(fromScopeKey, toScopeKey)
+  }, [])
 
   const {
     cancelRun,
@@ -630,6 +648,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     getRouteToken,
     handleSkinCommand,
     openMemoryGraph: openStarmap,
+    onSessionCreatedForSend: handleSessionCreatedForSend,
     refreshSessions,
     requestGateway,
     resumeStoredSession: resumeSession,
@@ -644,6 +663,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // sessions continue once those sessions are idle.
   useBackgroundQueueDrain({
     enabled: gatewayState === 'open',
+    owner: backgroundQueueOwner,
     runtimeIdByStoredSessionIdRef,
     selectedStoredSessionId,
     submitText
@@ -916,7 +936,13 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       return
     }
 
-    void archiveSession(sessionId)
+    const intent = $primarySessionOwnerIntent.get()
+
+    if (intent?.storedSessionId === sessionId) {
+      void archiveSession(sessionId, intent.ownerRoute)
+    } else {
+      void archiveSession(sessionId)
+    }
   }, [archiveSession])
 
   // Single global listener for every rebindable hotkey plus the on-screen
@@ -943,7 +969,11 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // close GESTURE (⌘-click / middle-click) — the strip reads the closer, not
   // the `uncloseable` flag, so the pane stays undismissable either way.
   useEffect(() => {
-    registerPaneCloser('workspace', () => void closeWorkspaceTab(id => navigate(sessionRoute(id))))
+    registerPaneCloser('workspace', () =>
+      void closeWorkspaceTab((id, ownerRoute) =>
+        openSession(id, navigate, 'main', { ownerRoute, workspaceMode: 'sessions' })
+      )
+    )
 
     return () => registerPaneCloser('workspace')
   }, [navigate])
@@ -956,21 +986,30 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const nextActions: WiringActions = {
     onAddContextRef: composer.addContextRefAttachment,
     onAddUrl: url => composer.addContextRefAttachment(`@url:${formatRefValue(url)}`, url),
-    onArchiveSession: sessionId => void archiveSession(sessionId),
+    onArchiveSession: (sessionId, ownerRoute) =>
+      ownerRoute ? void archiveSession(sessionId, ownerRoute) : void archiveSession(sessionId),
     onAttachDroppedItems: composer.attachDroppedItems,
     onAttachImageBlob: composer.attachImageBlob,
     onAttachPrCommentUrl: composer.attachPrCommentUrl,
     onBranchInNewChat: messageId => void branchInNewChat(messageId),
-    onBranchSession: sessionId => void branchStoredSession(sessionId),
+    onBranchSession: (sessionId, ownerRoute) =>
+      ownerRoute ? void branchStoredSession(sessionId, ownerRoute) : void branchStoredSession(sessionId),
     onCancel: cancelRun,
     onDeleteSelectedSession: () => {
       const id = $selectedStoredSessionId.get()
 
       if (id) {
-        void removeSession(id)
+        const intent = $primarySessionOwnerIntent.get()
+
+        if (intent?.storedSessionId === id) {
+          void removeSession(id, intent.ownerRoute)
+        } else {
+          void removeSession(id)
+        }
       }
     },
-    onDeleteSession: sessionId => void removeSession(sessionId),
+    onDeleteSession: (sessionId, ownerRoute) =>
+      ownerRoute ? void removeSession(sessionId, ownerRoute) : void removeSession(sessionId),
     onDismissError: dismissError,
     onEdit: editMessage,
     onLoadMoreMessaging: loadMoreMessagingForPlatform,
@@ -998,15 +1037,13 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     // (connection, profile) as the resume owner before navigating; untagged
     // rows (single-profile installs, legacy pages) keep the id-only path.
     onResumeSession: (sessionId, session) => {
-      const rowProfile = session?.profile?.trim()
+      const ownerRoute = sessionRowOwnerRoute(session)
 
-      if (rowProfile) {
-        requestSessionResume(sessionId, {
-          connectionId: session?.connection_id?.trim() || 'local',
-          ...(session?.connection_id?.trim() ? {} : { mode: 'local' as const }),
-          profile: rowProfile,
-          targetProfile: rowProfile
-        })
+      if (ownerRoute) {
+        requestSessionResume(sessionId, ownerRoute)
+        openSession(sessionId, navigate, 'in-place', { ownerRoute, workspaceMode: 'sessions' })
+
+        return
       }
 
       openSession(sessionId, navigate)

@@ -6,6 +6,13 @@ import type { ContextSuggestion } from '@/app/types'
 import type { HermesConnection } from '@/global'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { activeConnectionScopeSuffix, rescopeConnectionScopedStores } from '@/lib/connection-scoped'
+import {
+  normalizeSessionRowConnection,
+  normalizeSessionRowProfile,
+  ownerQualifiedSessionIdentity,
+  sessionRowIdentity,
+  sessionRowLiveIdentity
+} from '@/lib/session-row-identity'
 import { persistBoolean, persistString, readJson, storedBoolean, storedString, writeJson } from '@/lib/storage'
 import { syncCronModelImpactConnection } from '@/store/cron-model-impact-scope'
 import type { SessionInfo, UsageStats } from '@/types/hermes'
@@ -148,10 +155,56 @@ export function knownSessionOwner(sessions: readonly SessionInfo[], sessionId: n
     return undefined
   }
 
-  const session = sessions.find(candidate => sessionMatchesStoredId(candidate, sessionId))
-  const profile = session?.profile?.trim()
-  const connectionId = session?.connection_id?.trim()
+  const candidates = sessions.filter(candidate => sessionMatchesStoredId(candidate, sessionId))
   const hint = getSessionOwnerHint(sessionId)
+
+  if (candidates.length === 0) {
+    return hint
+  }
+
+  if (candidates.length > 1) {
+    if (hint) {
+      const hintConnectionId = hint.connectionId.trim()
+      const hintProfiles = new Set([hint.profile.trim() || 'default', hint.targetProfile?.trim() || 'default'])
+
+      const taggedHintMatch = candidates.some(
+        candidate =>
+          candidate.connection_id?.trim() === hintConnectionId &&
+          hintProfiles.has(candidate.profile?.trim() || 'default')
+      )
+
+      const allUntaggedProfilesMatch = candidates.every(
+        candidate => !candidate.connection_id?.trim() && hintProfiles.has(candidate.profile?.trim() || 'default')
+      )
+
+      if (taggedHintMatch || allUntaggedProfilesMatch) {
+        return hint
+      }
+    }
+
+    const owners = new Map<string, SessionOwnerScope>()
+
+    for (const candidate of candidates) {
+      const profile = candidate.profile?.trim()
+      const connectionId = candidate.connection_id?.trim()
+
+      const owner: SessionOwnerScope = connectionId
+        ? { connectionId, profile: profile || 'default' }
+        : profile || undefined
+
+      const key = connectionId
+        ? JSON.stringify(['route', connectionId, profile || 'default'])
+        : JSON.stringify(['profile', profile || ''])
+
+      owners.set(key, owner)
+    }
+
+    return owners.size === 1 ? owners.values().next().value : undefined
+  }
+
+  const session = candidates[0]
+  const profile = session.profile?.trim()
+  const connectionId = session.connection_id?.trim()
 
   if (connectionId) {
     return { connectionId, profile: profile || 'default' }
@@ -329,6 +382,31 @@ export const sessionMatchesStoredId = (
 // session, which is what made a populated recents list drag every stream. The
 // list is replaced wholesale (never mutated), so its reference is the cache key.
 type LineageRow = Pick<SessionInfo, '_lineage_root_id' | 'id'>
+type OwnedLineageRow = LineageRow & Pick<SessionInfo, 'connection_id' | 'profile'>
+interface LineageOwner {
+  connectionId: string
+  profile: string
+}
+
+const normalizeLineageProfile = (profile: unknown): string =>
+  typeof profile === 'string' && profile.trim() ? profile.trim() : 'default'
+
+function lineageRowsForOwner<T extends LineageRow>(sessions: readonly T[], owner?: LineageOwner): readonly T[] {
+  if (!owner) {
+    return sessions
+  }
+
+  const connectionId = owner.connectionId.trim() || 'local'
+  const profile = normalizeLineageProfile(owner.profile)
+
+  return sessions.filter(
+    session =>
+      (('connection_id' in session && typeof session.connection_id === 'string' ? session.connection_id.trim() : '') ||
+        'local') === connectionId &&
+      normalizeLineageProfile('profile' in session ? session.profile : undefined) === profile
+  )
+}
+
 const lineageIndexBySessions = new WeakMap<readonly LineageRow[], Map<string, string[]>>()
 
 function lineageIndex(sessions: readonly LineageRow[]): Map<string, string[]> {
@@ -383,13 +461,16 @@ export function lineageAliases(storedId: string, sessions: readonly LineageRow[]
 export function idsShareLineage(
   a: string,
   b: string,
-  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id'>[]
+  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id'>[],
+  owner?: LineageOwner
 ): boolean {
   if (a === b) {
     return true
   }
 
-  return sessions.some(session => sessionMatchesStoredId(session, a) && sessionMatchesStoredId(session, b))
+  return lineageRowsForOwner(sessions, owner).some(
+    session => sessionMatchesStoredId(session, a) && sessionMatchesStoredId(session, b)
+  )
 }
 
 /**
@@ -403,7 +484,8 @@ export function idsShareLineage(
 export function shouldMigrateComposerScope(
   fromKey: string | null | undefined,
   toKey: string | null | undefined,
-  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id'>[]
+  sessions: readonly OwnedLineageRow[],
+  owner?: LineageOwner
 ): boolean {
   const from = fromKey?.trim()
   const to = toKey?.trim()
@@ -412,7 +494,7 @@ export function shouldMigrateComposerScope(
     return false
   }
 
-  return idsShareLineage(from, to, sessions)
+  return idsShareLineage(from, to, sessions, owner)
 }
 
 /**
@@ -425,13 +507,14 @@ export function shouldMigrateComposerScope(
  */
 export function resolveComposerSessionKey(
   selectedSessionId: string | null | undefined,
-  sessions: readonly Pick<SessionInfo, '_lineage_root_id' | 'id'>[]
+  sessions: readonly OwnedLineageRow[],
+  owner?: LineageOwner
 ): string | null {
   if (!selectedSessionId) {
     return null
   }
 
-  const row = sessions.find(session => sessionMatchesStoredId(session, selectedSessionId))
+  const row = lineageRowsForOwner(sessions, owner).find(session => sessionMatchesStoredId(session, selectedSessionId))
 
   return row ? sessionPinId(row) : selectedSessionId
 }
@@ -477,6 +560,23 @@ function carriedConnectionId(prev: SessionInfo | undefined, incoming: SessionInf
     : undefined
 }
 
+function uniqueUntaggedPrevious(previous: SessionInfo[], incoming: SessionInfo): SessionInfo | undefined {
+  if (incoming.connection_id?.trim()) {
+    return undefined
+  }
+
+  const profile = profileKeyOf(incoming.profile)
+  const lineageIds = [incoming.id, incoming._lineage_root_id].filter((id): id is string => Boolean(id))
+
+  const candidates = previous.filter(
+    session =>
+      profileKeyOf(session.profile) === profile &&
+      lineageIds.some(storedSessionId => sessionMatchesStoredId(session, storedSessionId))
+  )
+
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
 export function mergeSessionPage(
   previous: SessionInfo[],
   incoming: SessionInfo[],
@@ -484,21 +584,13 @@ export function mergeSessionPage(
 ): SessionInfo[] {
   const keep = keepIds instanceof Set ? keepIds : new Set(keepIds)
 
-  // Rows are identified by (profile, id), never bare id: two profiles can
-  // hold sessions with the SAME stored id (restored backups, copied
-  // state.dbs, cross-profile imports — #92454). Keyed by bare id, the twins
-  // collapse into one sidebar row whose title/preview carry can stitch one
-  // profile's content onto the other profile's route — the user clicks a row
-  // previewing profile A and the resume dials profile B. Same-profile rows
-  // (including untagged ones, which normalize together) keep the exact
-  // carry behavior below.
-  // (Local normalize: importing @/store/profile here would be circular —
-  // same '' → 'default' rule as normalizeProfileKey.)
-  const profileKeyOf = (session: SessionInfo) => (session.profile ?? '').trim() || 'default'
-  const identity = (session: SessionInfo) => `${profileKeyOf(session)}::${session.id}`
-
-  const lineageIdentity = (session: SessionInfo) =>
-    `${profileKeyOf(session)}::${session._lineage_root_id ?? session.id}`
+  // Page metadata carries only within one exact rendered-row owner. Two
+  // registry connections can expose the same normalized profile and stored id;
+  // omitting connection_id here lets A's title/last_active contaminate B's row.
+  // The shared identity is also what React, sortable, virtual, selected and
+  // open-row state use, so the merge cannot disagree with the rendered list.
+  const identity = sessionRowLiveIdentity
+  const lineageIdentity = sessionRowIdentity
 
   // Carry a known title onto a row that arrives title-less, so a freshly
   // submitted session (e.g. a branch draft) holds its placeholder instead of
@@ -511,7 +603,17 @@ export function mergeSessionPage(
   const prevByLineage = new Map(previous.map(session => [lineageIdentity(session), session]))
 
   const merged = incoming.map(session => {
-    const prev = prevById.get(identity(session)) ?? prevByLineage.get(lineageIdentity(session))
+    // An untagged row normalizes to the local owner identity. That normalization
+    // is not proof that the row came from the local candidate: the aggregate can
+    // contain both local and remote copies of the same profile/id (or lineage).
+    // Establish uniqueness before any normalized exact lookup so local metadata
+    // cannot win merely because `undefined` connection_id normalizes to `local`.
+    const prev = session.connection_id?.trim()
+      ? prevById.get(identity(session)) ??
+        prevByLineage.get(lineageIdentity(session)) ??
+        uniqueUntaggedPrevious(previous, session)
+      : uniqueUntaggedPrevious(previous, session)
+
     // User-send stamps last_active before the DB flushes the user row
     // (last_active = MAX(messages.timestamp)). Keep the fresher of the two.
     const last_active = Math.max(prev?.last_active ?? 0, session.last_active ?? 0)
@@ -698,6 +800,18 @@ export const $sessionProfilesUsage = atom<Record<string, ProfileUsage>>({})
 export const $sessionsLoading = atom(true)
 export const $activeSessionId = atom<string | null>(null)
 export const $selectedStoredSessionId = atom<string | null>(null)
+
+export interface PrimarySessionOwnerIntent {
+  ownerRoute: SessionOwnerRoute
+  storedSessionId: string
+}
+
+export const $primarySessionOwnerIntent = atom<PrimarySessionOwnerIntent | null>(null)
+
+export function setPrimarySessionOwnerIntent(intent: PrimarySessionOwnerIntent | null): void {
+  $primarySessionOwnerIntent.set(intent)
+}
+
 export interface ActiveSessionStoredIdRotation {
   nextStoredSessionId: string
   previousStoredSessionId: string
@@ -839,6 +953,34 @@ hydrateSessionOwnerHints()
 
 export function setSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): void {
   if (rememberSessionOwnerHint(sessionId, route)) {
+    persistSessionOwnerHints()
+  }
+}
+
+/** Drop one exact owner's persisted hints for the deleted session aliases.
+ * Same raw ids on other connections remain routable. */
+export function forgetSessionOwnerHints(
+  candidateIds: readonly (null | string | undefined)[],
+  ownerRoute: Pick<SessionOwnerRoute, 'connectionId' | 'profile'>
+): void {
+  const ids = new Set(candidateIds.flatMap(id => (id?.trim() ? [id.trim()] : [])))
+  const connectionId = ownerRoute.connectionId.trim()
+  const profile = ownerRoute.profile.trim() || 'default'
+
+  if (!ids.size || !connectionId) {
+    return
+  }
+
+  let changed = false
+
+  for (const [key, entry] of [...sessionOwnerHints]) {
+    if (ids.has(entry.id) && entry.route.connectionId === connectionId && entry.route.profile === profile) {
+      sessionOwnerHints.delete(key)
+      changed = true
+    }
+  }
+
+  if (changed) {
     persistSessionOwnerHints()
   }
 }
@@ -1015,15 +1157,36 @@ export function markAllSessionsRead() {
 // already-viewed completion keeps re-lighting the row.
 export const $lastReadAtBySessionId = atom<Record<string, number>>({})
 
+function unreadFamilyIdentities(storedSessionId: string, ownerRoute?: SessionOwnerRoute): string[] {
+  const sessions = $sessions.get()
+
+  if (!ownerRoute) {
+    return lineageAliases(storedSessionId, sessions)
+  }
+
+  const connectionId = normalizeSessionRowConnection(ownerRoute.connectionId)
+  const profile = normalizeSessionRowProfile(ownerRoute.profile)
+
+  const ownerRows = sessions.filter(
+    row =>
+      normalizeSessionRowConnection(row.connection_id) === connectionId &&
+      normalizeSessionRowProfile(row.profile) === profile
+  )
+
+  return lineageAliases(storedSessionId, ownerRows).map(id =>
+    ownerQualifiedSessionIdentity(connectionId, profile, id)
+  )
+}
+
 /** A new turn started for this session: the read baseline only guarded the
  *  PREVIOUS completion's re-asserts, so drop it — the new turn's finish must
  *  re-light even when it lands in the same millisecond as the last read. */
-export const clearReadBaseline = (storedSessionId: string) => {
+export const clearReadBaseline = (storedSessionId: string, ownerRoute?: SessionOwnerRoute) => {
   const map = $lastReadAtBySessionId.get()
+  const familyIds = unreadFamilyIdentities(storedSessionId, ownerRoute)
 
-  if (storedSessionId in map) {
-    const { [storedSessionId]: _dropped, ...rest } = map
-    $lastReadAtBySessionId.set(rest)
+  if (familyIds.some(id => id in map)) {
+    $lastReadAtBySessionId.set(Object.fromEntries(Object.entries(map).filter(([id]) => !familyIds.includes(id))))
   }
 }
 
@@ -1034,14 +1197,21 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
   // root), not just the exact row: the sidebar lights the dot for every alias
   // of a lineage, so reading any row must clear all of them.
   const id = $selectedStoredSessionId.get()
+  const primaryIntent = id ? $primarySessionOwnerIntent.get() : null
+
+  const ownerRoute = id
+    ? primaryIntent?.storedSessionId === id
+      ? primaryIntent.ownerRoute
+      : getSessionOwnerHint(id)
+    : undefined
 
   if (id) {
-    markSessionRead(id)
+    markSessionRead(id, ownerRoute)
   }
 
   // ...and the persisted watermark flag, when the row carried one.
   if (id) {
-    void clearUnreadOnOpen(id)
+    void clearUnreadOnOpen(id, ownerRoute)
   }
 }
 
@@ -1050,13 +1220,15 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
  *  baseline so a later completion that settles BEFORE this view is not
  *  re-lit. Must be callable before any focus short-circuit (openSession top)
  *  so re-clicking an already-visible session still clears its dot. */
-export const markSessionRead = (storedSessionId: string | null | undefined) => {
+export const markSessionRead = (
+  storedSessionId: string | null | undefined,
+  ownerRoute?: SessionOwnerRoute
+) => {
   if (!storedSessionId) {
     return
   }
 
-  const sessions = $sessions.get()
-  const familyIds = new Set<string>(lineageAliases(storedSessionId, sessions))
+  const familyIds = new Set<string>(unreadFamilyIdentities(storedSessionId, ownerRoute))
 
   const lastReadAt = Date.now()
   const nextReadMap = { ...$lastReadAtBySessionId.get() }

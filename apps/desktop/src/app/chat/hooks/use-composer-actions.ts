@@ -1,7 +1,9 @@
 import { useCallback } from 'react'
 
 import { requestComposerFocus, requestComposerInsert, requestComposerInsertRefs } from '@/app/chat/composer/focus'
+import { useCommittedActionScope } from '@/app/chat/composer/hooks/use-committed-action-scope'
 import { droppedFileInlineRef } from '@/app/chat/composer/inline-refs'
+import { useComposerSurfaceId } from '@/app/chat/composer/scope'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { useI18n } from '@/i18n'
 import { attachmentId, contextPath, pathLabel } from '@/lib/chat-runtime'
@@ -289,6 +291,7 @@ const MAIN_ACTIONS_SCOPE: ComposerActionsScope = {
 
 interface ComposerActionsOptions {
   activeSessionId: string | null
+  composerScopeKey?: string | null
   currentCwd: string
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
   scope?: ComposerActionsScope
@@ -296,39 +299,66 @@ interface ComposerActionsOptions {
 
 export function useComposerActions({
   activeSessionId,
+  composerScopeKey = activeSessionId,
   currentCwd,
   requestGateway,
   scope = MAIN_ACTIONS_SCOPE
 }: ComposerActionsOptions) {
   const { t } = useI18n()
   const copy = t.desktop
+  const surfaceId = useComposerSurfaceId()
+  const actionIsCurrent = useCommittedActionScope(composerScopeKey, false)
 
   /** Add to this scope's composer and focus it. All sidebar/picker/drop
    *  attach paths funnel through here. */
   const attachToMain = useCallback(
     (attachment: ComposerAttachment) => {
+      if (!actionIsCurrent()) {
+        return
+      }
+
       scope.add(attachment)
-      requestComposerFocus(scope.target)
+      requestComposerFocus(scope.target, { surfaceId: surfaceId ?? undefined })
     },
-    [scope]
+    [actionIsCurrent, scope, surfaceId]
   )
 
-  const addTextToDraft = useCallback((text: string) => {
-    requestComposerInsert(text, { mode: 'block' })
-  }, [])
+  const addTextToDraft = useCallback(
+    (text: string) => {
+      if (actionIsCurrent()) {
+        requestComposerInsert(text, {
+          mode: 'block',
+          surfaceId: surfaceId ?? undefined,
+          target: scope.target
+        })
+      }
+    },
+    [actionIsCurrent, scope.target, surfaceId]
+  )
 
-  const addTerminalSelectionAttachment = useCallback((text: string, label = 'selection') => {
-    const trimmed = text.trim()
-    const normalizedLabel = label.trim() || 'selection'
-    const refText = `@terminal:${formatRefValue(normalizedLabel)}`
+  const addTerminalSelectionAttachment = useCallback(
+    (text: string, label = 'selection') => {
+      if (!actionIsCurrent()) {
+        return
+      }
 
-    if (!trimmed) {
-      return
-    }
+      const trimmed = text.trim()
+      const normalizedLabel = label.trim() || 'selection'
+      const refText = `@terminal:${formatRefValue(normalizedLabel)}`
 
-    setComposerTerminalSelection(normalizedLabel, trimmed)
-    requestComposerInsert(refText, { mode: 'inline' })
-  }, [])
+      if (!trimmed) {
+        return
+      }
+
+      setComposerTerminalSelection(normalizedLabel, trimmed)
+      requestComposerInsert(refText, {
+        mode: 'inline',
+        surfaceId: surfaceId ?? undefined,
+        target: scope.target
+      })
+    },
+    [actionIsCurrent, scope.target, surfaceId]
+  )
 
   const addContextRefAttachment = useCallback(
     (refText: string, label?: string, detail?: string) => {
@@ -356,16 +386,23 @@ export function useComposerActions({
   // downgrades to a plain `url` attachment so the paste is never lost.
   const attachPrCommentUrl = useCallback(
     (url: string): boolean => {
+      if (!actionIsCurrent()) {
+        return false
+      }
+
       const id = attachmentId('review', url)
       const refText = `@url:${formatRefValue(url)}`
 
-      attachToMain({
+      const baseAttachment: ComposerAttachment = {
         id,
+        occurrenceId: createComposerAttachmentOccurrenceId(),
         kind: 'review',
         label: url.replace(/^https:\/\/github\.com\//, '').replace(/#.*$/, ''),
         refText,
         uploadState: 'uploading'
-      })
+      }
+
+      attachToMain(baseAttachment)
 
       void (async () => {
         const comment = currentCwd
@@ -375,23 +412,28 @@ export function useComposerActions({
           : null
 
         if (comment) {
-          scope.update({
-            id,
+          scope.updateIfCurrent(baseAttachment, {
             kind: 'review',
             label: comment.path
               ? `${pathLabel(comment.path)}${comment.line ? `:${comment.line}` : ''} — @${comment.author}`
               : `PR #${comment.prNumber} — @${comment.author}`,
             detail: JSON.stringify(comment),
-            refText
+            refText,
+            uploadState: undefined
           })
         } else {
-          scope.update({ id, kind: 'url', label: pathLabel(url), refText })
+          scope.updateIfCurrent(baseAttachment, {
+            kind: 'url',
+            label: pathLabel(url),
+            refText,
+            uploadState: undefined
+          })
         }
       })()
 
       return true
     },
-    [attachToMain, currentCwd, scope]
+    [actionIsCurrent, attachToMain, currentCwd, scope]
   )
 
   const pickContextPaths = useCallback(
@@ -402,7 +444,7 @@ export function useComposerActions({
         directories: kind === 'folder'
       })
 
-      if (!paths?.length) {
+      if (!actionIsCurrent() || !paths?.length) {
         return
       }
 
@@ -419,12 +461,12 @@ export function useComposerActions({
         })
       }
     },
-    [attachToMain, currentCwd]
+    [actionIsCurrent, attachToMain, currentCwd]
   )
 
   const insertContextPathInlineRef = useCallback(
     (path: string, isDirectory = false) => {
-      if (!path) {
+      if (!actionIsCurrent() || !path) {
         return false
       }
 
@@ -434,17 +476,17 @@ export function useComposerActions({
         return false
       }
 
-      requestComposerInsertRefs([ref], { target: scope.target })
-      requestComposerFocus(scope.target)
+      requestComposerInsertRefs([ref], { surfaceId: surfaceId ?? undefined, target: scope.target })
+      requestComposerFocus(scope.target, { surfaceId: surfaceId ?? undefined })
 
       return true
     },
-    [currentCwd, scope.target]
+    [actionIsCurrent, currentCwd, scope.target, surfaceId]
   )
 
   const attachContextFilePath = useCallback(
     (filePath: string) => {
-      if (!filePath) {
+      if (!actionIsCurrent() || !filePath) {
         return false
       }
 
@@ -461,12 +503,12 @@ export function useComposerActions({
 
       return true
     },
-    [attachToMain, currentCwd]
+    [actionIsCurrent, attachToMain, currentCwd]
   )
 
   const attachImagePath = useCallback(
     async (filePath: string) => {
-      if (!filePath) {
+      if (!actionIsCurrent() || !filePath) {
         return false
       }
 
@@ -497,12 +539,14 @@ export function useComposerActions({
 
         return true
       } catch (err) {
-        notifyError(err, copy.imagePreviewFailed)
+        if (actionIsCurrent()) {
+          notifyError(err, copy.imagePreviewFailed)
+        }
 
         return true
       }
     },
-    [attachToMain, copy.imagePreviewFailed, scope]
+    [actionIsCurrent, attachToMain, copy.imagePreviewFailed, scope]
   )
 
   const attachImageBlob = useCallback(
@@ -517,8 +561,17 @@ export function useComposerActions({
 
       try {
         const buffer = await blob.arrayBuffer()
+
+        if (!actionIsCurrent()) {
+          return false
+        }
+
         const data = new Uint8Array(buffer)
         const savedPath = await window.hermesDesktop?.saveImageBuffer(data, blobExtension(blob))
+
+        if (!actionIsCurrent()) {
+          return false
+        }
 
         if (!savedPath) {
           notify({ kind: 'error', title: copy.imageAttach, message: copy.imageWriteFailed })
@@ -533,7 +586,7 @@ export function useComposerActions({
         return false
       }
     },
-    [attachImagePath, copy.imageAttach, copy.imageAttachFailed, copy.imageWriteFailed]
+    [actionIsCurrent, attachImagePath, copy.imageAttach, copy.imageAttachFailed, copy.imageWriteFailed]
   )
 
   const pickImages = useCallback(async () => {
@@ -548,19 +601,23 @@ export function useComposerActions({
       ]
     })
 
-    if (!paths?.length) {
+    if (!actionIsCurrent() || !paths?.length) {
       return
     }
 
     for (const path of paths) {
       await attachImagePath(path)
     }
-  }, [attachImagePath, copy.attachImages, currentCwd, t.composer.images])
+  }, [actionIsCurrent, attachImagePath, copy.attachImages, currentCwd, t.composer.images])
 
   const pasteClipboardImage = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
       try {
         const path = await window.hermesDesktop?.saveClipboardImage()
+
+        if (!actionIsCurrent()) {
+          return false
+        }
 
         if (!path) {
           if (!silent) {
@@ -574,9 +631,7 @@ export function useComposerActions({
           return false
         }
 
-        await attachImagePath(path)
-
-        return true
+        return attachImagePath(path)
       } catch (err) {
         if (!silent) {
           notifyError(err, copy.clipboardPasteFailed)
@@ -585,12 +640,12 @@ export function useComposerActions({
         return false
       }
     },
-    [attachImagePath, copy.clipboard, copy.clipboardPasteFailed, copy.noClipboardImage]
+    [actionIsCurrent, attachImagePath, copy.clipboard, copy.clipboardPasteFailed, copy.noClipboardImage]
   )
 
   const attachContextFolderPath = useCallback(
     (folderPath: string) => {
-      if (!folderPath) {
+      if (!actionIsCurrent() || !folderPath) {
         return false
       }
 
@@ -607,12 +662,12 @@ export function useComposerActions({
 
       return true
     },
-    [attachToMain, currentCwd]
+    [actionIsCurrent, attachToMain, currentCwd]
   )
 
   const attachDroppedItems = useCallback(
     async (candidates: DroppedFile[]) => {
-      if (candidates.length === 0) {
+      if (!actionIsCurrent() || candidates.length === 0) {
         return false
       }
 
@@ -620,6 +675,10 @@ export function useComposerActions({
       let lastFailure: string | null = null
 
       for (const candidate of candidates) {
+        if (!actionIsCurrent()) {
+          return false
+        }
+
         const { file, isDirectory, path: knownPath } = candidate
 
         // Path-only entry (in-app drag from the file browser tree, etc.).
@@ -699,11 +758,15 @@ export function useComposerActions({
 
       return attached
     },
-    [attachContextFilePath, attachContextFolderPath, attachImageBlob, attachImagePath, copy.dropFiles]
+    [actionIsCurrent, attachContextFilePath, attachContextFolderPath, attachImageBlob, attachImagePath, copy.dropFiles]
   )
 
   const removeAttachment = useCallback(
     async (id: string) => {
+      if (!actionIsCurrent()) {
+        return
+      }
+
       const removed = scope.remove(id)
 
       if (
@@ -719,7 +782,7 @@ export function useComposerActions({
         }).catch(() => undefined)
       }
     },
-    [activeSessionId, requestGateway, scope]
+    [actionIsCurrent, activeSessionId, requestGateway, scope]
   )
 
   return {

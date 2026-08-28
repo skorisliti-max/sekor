@@ -4,11 +4,13 @@
 
 import { pathToFileURL } from 'node:url'
 
+import { normalizeSessionWindowOwnerRoute } from './session-windows'
+
 /**
  * Build the renderer URL for the HUD window.
  *
  * Same query-before-hash contract as `buildSessionWindowUrl`: `?win=hud` and
- * the optional `profile=` MUST sit in the search string before the '#', or
+ * optional `profile=` / `newChatGeneration=` MUST sit in the search string before the '#', or
  * HashRouter swallows them as part of the route.
  *
  * The profile is what the HUD renderer adopts at boot. Session ids are scoped
@@ -21,19 +23,51 @@ export function buildHudWindowUrl(
   sessionId: null | string | undefined,
   {
     devServer,
+    newChatGeneration,
+    ownerRoute,
     profile,
     rendererIndexPath
-  }: { devServer?: null | string; profile?: null | string; rendererIndexPath?: string } = {}
+  }: {
+    devServer?: null | string
+    newChatGeneration?: null | number | string
+    ownerRoute?: unknown
+    profile?: null | string
+    rendererIndexPath?: string
+  } = {}
 ): string {
-  const profileKey = typeof profile === 'string' ? profile.trim() : ''
-  const query = `?win=hud${profileKey ? `&profile=${encodeURIComponent(profileKey)}` : ''}`
+  const owner = normalizeSessionWindowOwnerRoute(ownerRoute)
+  const profileKey = owner?.profile || (typeof profile === 'string' ? profile.trim() : '')
+  const generation = newChatGeneration == null ? '' : String(newChatGeneration).trim()
+  const query: string[] = ['win=hud']
+
+  if (owner) {
+    query.push(`connection=${encodeURIComponent(owner.connectionId)}`)
+  }
+
+  if (profileKey) {
+    query.push(`profile=${encodeURIComponent(profileKey)}`)
+  }
+
+  if (owner?.targetProfile) {
+    query.push(`targetProfile=${encodeURIComponent(owner.targetProfile)}`)
+  }
+
+  if (owner?.mode) {
+    query.push(`mode=${owner.mode}`)
+  }
+
+  if (generation) {
+    query.push(`newChatGeneration=${encodeURIComponent(generation)}`)
+  }
+
+  const queryString = `?${query.join('&')}`
   const route = sessionId ? `#/${encodeURIComponent(sessionId)}` : '#/'
 
   if (devServer) {
     const base = devServer.endsWith('/') ? devServer.slice(0, -1) : devServer
 
-    return `${base}/${query}${route}`
+    return `${base}/${queryString}${route}`
   }
 
-  return `${pathToFileURL(rendererIndexPath!).toString()}${query}${route}`
+  return `${pathToFileURL(rendererIndexPath!).toString()}${queryString}${route}`
 }

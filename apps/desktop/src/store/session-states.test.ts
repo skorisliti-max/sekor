@@ -4,8 +4,16 @@ import type { ClientSessionState } from '@/app/types'
 import { findGroupOfPane, group, split } from '@/components/pane-shell/tree/model'
 import { $layoutTree, noteActiveTreeGroup } from '@/components/pane-shell/tree/store'
 import { $workspaceMode, setWorkspaceScope } from '@/components/pane-shell/workspace-scope'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $activeSessionId, $connection, $selectedStoredSessionId, setSessions } from '@/store/session'
+import {
+  $activeSessionId,
+  $connection,
+  $selectedStoredSessionId,
+  $unreadFinishedSessionIds,
+  setPrimarySessionOwnerIntent,
+  setSessions
+} from '@/store/session'
 import type { SessionTile } from '@/store/session-states'
 import {
   $focusedStoredSessionId,
@@ -14,6 +22,7 @@ import {
   blankDraftTile,
   clearAllSessionStates,
   closeAllOpenSessionTiles,
+  closeSessionTile,
   focusedSessionNeedsRoute,
   focusOpenSession,
   foregroundSessionScopes,
@@ -24,19 +33,27 @@ import {
   openSessionTile,
   orderTilesByTree,
   patchSessionTile,
+  patchSessionTileForOwnerGeneration,
   recordSessionEventScope,
   releaseSessionTranscript,
   requestForOwnedSession,
   resetTileRuntimeBindings,
   selectionHomesToWorkspace,
   type SessionTileDelegate,
+  sessionTileIdentity,
   sessionTileOwnerRoute,
+  sessionTilePaneId,
   setSessionTileDelegate,
   setSessionTileWorkspaceScope
 } from '@/store/session-states'
+import { $unreadFinishedMarkers, markSessionUnreadFinished } from '@/store/session-unread'
+import type { SessionInfo } from '@/types/hermes'
 
 const tile = (storedSessionId: string): SessionTile => ({ storedSessionId })
 const tilePane = (id: string) => `session-tile:${id}`
+
+const session = (id: string, extra: Partial<SessionInfo> = {}): SessionInfo =>
+  ({ id, message_count: 1, source: 'cli', started_at: 0, title: id, ...extra }) as SessionInfo
 
 describe('foregroundSessionScopes', () => {
   beforeEach(() => {
@@ -111,8 +128,39 @@ describe('resetTileRuntimeBindings', () => {
 
     expect(invalidateRuntimeBindings).toHaveBeenCalledTimes(1)
     expect($sessionTiles.get()).toEqual([
-      { anchor: undefined, before: undefined, dir: undefined, storedSessionId: 'stored-a' }
+      { anchor: undefined, before: undefined, dir: undefined, ownerGeneration: 1, storedSessionId: 'stored-a' }
     ])
+  })
+
+  it('rejects stale resumes while reconnect generations advance monotonically', () => {
+    const ownerRoute = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+
+    $sessionTiles.set([
+      {
+        ownerGeneration: 0,
+        ownerRoute,
+        runtimeId: 'runtime-dead',
+        storedSessionId: 'stored-a'
+      }
+    ])
+
+    resetTileRuntimeBindings()
+
+    expect($sessionTiles.get()[0]).toMatchObject({ ownerGeneration: 1, ownerRoute, storedSessionId: 'stored-a' })
+    expect($sessionTiles.get()[0]).not.toHaveProperty('runtimeId')
+    expect(
+      patchSessionTileForOwnerGeneration('stored-a', 0, { runtimeId: 'runtime-stale-zero' }, ownerRoute)
+    ).toBe(false)
+
+    // A reconnect while the replacement resume is still in flight has no
+    // runtime binding to clear, but must invalidate that generation too.
+    resetTileRuntimeBindings()
+
+    expect($sessionTiles.get()[0]).toMatchObject({ ownerGeneration: 2, ownerRoute, storedSessionId: 'stored-a' })
+    expect(
+      patchSessionTileForOwnerGeneration('stored-a', 1, { runtimeId: 'runtime-stale-one' }, ownerRoute)
+    ).toBe(false)
+    expect($sessionTiles.get()[0]).not.toHaveProperty('runtimeId')
   })
 
   it('tolerates a delegate without invalidateRuntimeBindings (older wiring)', () => {
@@ -144,7 +192,9 @@ describe('resetTileRuntimeBindings', () => {
     resetTileRuntimeBindings('work-vps')
 
     expect($sessionTiles.get()[0]?.runtimeId).toBe('runtime-bot')
-    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(new Set(['stored-bot']))
+    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(
+      new Set([sessionTileIdentity('stored-bot', $sessionTiles.get()[0]?.ownerRoute)])
+    )
   })
 
   it('rebinds only the restarted connection while preserving other Bot gateways', () => {
@@ -188,7 +238,42 @@ describe('resetTileRuntimeBindings', () => {
     expect(workBot).toMatchObject({ runtimeId: 'runtime-work-live', storedSessionId: 'stored-work-bot' })
     expect(ordinarySession).toMatchObject({ storedSessionId: 'stored-session' })
     expect(ordinarySession).not.toHaveProperty('runtimeId')
-    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(new Set(['stored-barry-sibling-bot', 'stored-work-bot']))
+    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(
+      new Set([
+        sessionTileIdentity('stored-barry-sibling-bot', barrySibling?.ownerRoute),
+        sessionTileIdentity('stored-work-bot', workBot?.ownerRoute)
+      ])
+    )
+  })
+
+  it('preserves duplicate-id bindings by exact owner identity', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const invalidateRuntimeBindings = vi.fn()
+
+    setSessionTileDelegate({ invalidateRuntimeBindings } as unknown as SessionTileDelegate)
+    $sessionTiles.set([
+      {
+        ownerRoute: ownerA,
+        runtimeId: 'runtime-a-dead',
+        storedSessionId: 'shared-reconnect',
+        workspaceMode: 'bots'
+      },
+      {
+        ownerRoute: ownerB,
+        runtimeId: 'runtime-b-live',
+        storedSessionId: 'shared-reconnect',
+        workspaceMode: 'bots'
+      }
+    ])
+
+    resetTileRuntimeBindings({ connectionId: ownerA.connectionId, profile: ownerA.profile })
+
+    expect($sessionTiles.get()).toEqual([
+      expect.not.objectContaining({ runtimeId: expect.anything() }),
+      expect.objectContaining({ ownerRoute: ownerB, runtimeId: 'runtime-b-live' })
+    ])
+    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(new Set([sessionTileIdentity('shared-reconnect', ownerB)]))
   })
 
   it('unknown restarted identity preserves only Bot runtimes owned by provably-live connections', () => {
@@ -223,7 +308,9 @@ describe('resetTileRuntimeBindings', () => {
     expect(legacyBot).not.toHaveProperty('runtimeId')
     expect(workBot).toMatchObject({ runtimeId: 'runtime-work-live', storedSessionId: 'stored-work-bot' })
     expect(ordinarySession).not.toHaveProperty('runtimeId')
-    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(new Set(['stored-work-bot']))
+    expect(invalidateRuntimeBindings).toHaveBeenCalledWith(
+      new Set([sessionTileIdentity('stored-work-bot', workBot?.ownerRoute)])
+    )
   })
 })
 
@@ -232,7 +319,11 @@ describe('SessionTile workspace scope', () => {
     $activeGatewayProfile.set('default')
     $layoutTree.set(null)
     $selectedStoredSessionId.set(null)
+    setPrimarySessionOwnerIntent(null)
     $sessionTiles.set([])
+    setSessions([])
+    $unreadFinishedSessionIds.set([])
+    $unreadFinishedMarkers.set({})
   })
 
   it('stores an exact Bot owner and keeps it through placement patches', () => {
@@ -257,6 +348,144 @@ describe('SessionTile workspace scope', () => {
         workspaceOwnerKey: 'connection-a::default'
       })
     ])
+  })
+
+  it('keeps duplicate stored ids as distinct exact-owner tiles', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    openSessionTile('shared-id', 'right', undefined, undefined, { ownerRoute: ownerA, workspaceMode: 'sessions' })
+    openSessionTile('shared-id', 'right', undefined, undefined, { ownerRoute: ownerB, workspaceMode: 'sessions' })
+
+    expect($sessionTiles.get()).toEqual([
+      expect.objectContaining({ ownerRoute: ownerA, storedSessionId: 'shared-id' }),
+      expect.objectContaining({ ownerRoute: ownerB, storedSessionId: 'shared-id' })
+    ])
+  })
+
+  it('marks and acks only the exact owner when a duplicate tile opens', () => {
+    const ownerRouteA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerRouteB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const ownerA = session('shared-unread', { connection_id: 'source-a', profile: 'worker' })
+    const ownerB = session('shared-unread', { connection_id: 'source-b', profile: 'worker' })
+
+    setSessions([ownerA, ownerB])
+    markSessionUnreadFinished('shared-unread', ownerRouteA)
+    markSessionUnreadFinished('shared-unread', ownerRouteB)
+
+    openSessionTile('shared-unread', 'right', undefined, undefined, {
+      ownerRoute: ownerRouteB,
+      workspaceMode: 'sessions'
+    })
+
+    expect($unreadFinishedSessionIds.get()).toEqual([sessionRowIdentity(ownerA)])
+    expect($unreadFinishedMarkers.get()).toEqual({ worker: [sessionRowIdentity(ownerA)] })
+  })
+
+  it('focuses the exact-owner pane when duplicate stored ids coexist', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const paneA = sessionTilePaneId('shared-focus-id', ownerA)
+    const paneB = sessionTilePaneId('shared-focus-id', ownerB)
+
+    openSessionTile('shared-focus-id', 'right', undefined, undefined, {
+      ownerRoute: ownerA,
+      workspaceMode: 'sessions'
+    })
+    openSessionTile('shared-focus-id', 'right', undefined, undefined, {
+      ownerRoute: ownerB,
+      workspaceMode: 'sessions'
+    })
+    $layoutTree.set(group([paneA, paneB], { active: paneA, id: 'owners' }))
+
+    expect(
+      focusOpenSession('shared-focus-id', {
+        ownerRoute: ownerB,
+        workspaceMode: 'sessions'
+      })
+    ).toBe('tile')
+    expect(findGroupOfPane($layoutTree.get()!, paneB)?.active).toBe(paneB)
+  })
+
+  it('marks only the newly focused exact-owner twin read', () => {
+    const ownerRouteA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerRouteB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const ownerA = session('shared-focus-unread', { connection_id: 'source-a', profile: 'worker' })
+    const ownerB = session('shared-focus-unread', { connection_id: 'source-b', profile: 'worker' })
+    const paneA = sessionTilePaneId('shared-focus-unread', ownerRouteA)
+    const paneB = sessionTilePaneId('shared-focus-unread', ownerRouteB)
+
+    setSessions([ownerA, ownerB])
+    openSessionTile('shared-focus-unread', 'right', undefined, undefined, {
+      ownerRoute: ownerRouteA,
+      workspaceMode: 'sessions'
+    })
+    openSessionTile('shared-focus-unread', 'right', undefined, undefined, {
+      ownerRoute: ownerRouteB,
+      workspaceMode: 'sessions'
+    })
+    $layoutTree.set(group([paneA, paneB], { active: paneA, id: 'unread-owners' }))
+    focusOpenSession('shared-focus-unread', { ownerRoute: ownerRouteA, workspaceMode: 'sessions' })
+    markSessionUnreadFinished('shared-focus-unread', ownerRouteA)
+    markSessionUnreadFinished('shared-focus-unread', ownerRouteB)
+
+    focusOpenSession('shared-focus-unread', { ownerRoute: ownerRouteB, workspaceMode: 'sessions' })
+
+    expect($unreadFinishedSessionIds.get()).toEqual([sessionRowIdentity(ownerA)])
+    expect($unreadFinishedMarkers.get()).toEqual({ worker: [sessionRowIdentity(ownerA)] })
+  })
+
+  it('closes only the requested exact-owner duplicate tile', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    openSessionTile('shared-close-id', 'right', undefined, undefined, {
+      ownerRoute: ownerA,
+      workspaceMode: 'sessions'
+    })
+    openSessionTile('shared-close-id', 'right', undefined, undefined, {
+      ownerRoute: ownerB,
+      workspaceMode: 'sessions'
+    })
+
+    closeSessionTile('shared-close-id', ownerB)
+
+    expect($sessionTiles.get()).toEqual([
+      expect.objectContaining({ ownerRoute: ownerA, storedSessionId: 'shared-close-id' })
+    ])
+  })
+
+  it('does not focus duplicate-id main owned by another exact route', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    $selectedStoredSessionId.set('shared-main-id')
+    setPrimarySessionOwnerIntent({ ownerRoute: ownerA, storedSessionId: 'shared-main-id' })
+
+    expect(
+      focusOpenSession('shared-main-id', {
+        ownerRoute: ownerB,
+        workspaceMode: 'sessions'
+      })
+    ).toBeNull()
+  })
+
+  it('does not focus a duplicate-id tile owned by another exact route', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    openSessionTile('shared-focus-id', 'right', undefined, undefined, {
+      ownerRoute: ownerA,
+      workspaceMode: 'sessions'
+    })
+
+    expect(
+      focusOpenSession('shared-focus-id', {
+        ownerRoute: ownerB,
+        workspaceMode: 'sessions'
+      })
+    ).toBeNull()
+    expect($sessionTiles.get()[0]?.ownerRoute).toEqual(ownerA)
   })
 
   it('allows a Bot-scoped tab when the same stored session is hidden in Sessions main', () => {
@@ -324,6 +553,7 @@ describe('SessionTile workspace scope', () => {
       anchor: undefined,
       before: undefined,
       dir: undefined,
+      ownerGeneration: 1,
       storedSessionId: 'bot-chat',
       workspaceMode: 'bots',
       workspaceOwnerKey: 'connection-a::default'
@@ -446,7 +676,24 @@ describe('nextSessionTileForWorkspace (⌘W promotion source)', () => {
     $layoutTree.set(group(['workspace', tilePane('a'), tilePane('b')], { active: 'workspace', id: 'main' }))
     $sessionTiles.set([tile('a'), tile('b')])
 
-    expect(nextSessionTileForWorkspace()).toBe('a')
+    expect(nextSessionTileForWorkspace()).toEqual(tile('a'))
+  })
+
+  it('returns the exact owner tile when duplicate stored ids share the workspace strip', () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const tileA = { ownerRoute: ownerA, storedSessionId: 'shared-promotion' }
+    const tileB = { ownerRoute: ownerB, storedSessionId: 'shared-promotion' }
+
+    $layoutTree.set(
+      group(
+        ['workspace', sessionTilePaneId('shared-promotion', ownerB), sessionTilePaneId('shared-promotion', ownerA)],
+        { active: 'workspace', id: 'main' }
+      )
+    )
+    $sessionTiles.set([tileA, tileB])
+
+    expect(nextSessionTileForWorkspace()).toEqual(tileB)
   })
 
   it('side-by-side layout: a tile in ANOTHER zone still promotes instead of dropping main to a fresh draft (#88924)', () => {
@@ -460,7 +707,7 @@ describe('nextSessionTileForWorkspace (⌘W promotion source)', () => {
     )
     $sessionTiles.set([tile('side')])
 
-    expect(nextSessionTileForWorkspace()).toBe('side')
+    expect(nextSessionTileForWorkspace()).toEqual(tile('side'))
   })
 
   it('returns null when no live tile exists anywhere in the tree', () => {
@@ -508,9 +755,13 @@ describe('boot-restore selection homing (⌘R tab persistence)', () => {
 })
 
 describe('$focusedStoredSessionId in Bot Mode (#96062)', () => {
+  const botOwner = { connectionId: 'source-b', mode: 'remote' as const, profile: 'bot:b' }
+  const botPane = sessionTilePaneId('chat-b', botOwner)
+
   afterEach(() => {
     $layoutTree.set(null)
     $selectedStoredSessionId.set(null)
+    $sessionTiles.set([])
     setWorkspaceScope('sessions')
   })
 
@@ -524,10 +775,11 @@ describe('$focusedStoredSessionId in Bot Mode (#96062)', () => {
     // home over the still-visible chat (the reported "jumps to the list").
     setWorkspaceScope('bots', 'bot:b')
     $selectedStoredSessionId.set(null)
+    $sessionTiles.set([{ ownerRoute: botOwner, storedSessionId: 'chat-b' }])
     $layoutTree.set(
       split('row', [
         group(['sessions', 'hermes-bots:pane'], { active: 'hermes-bots:pane', id: 'grp-sessions' }),
-        group(['workspace', tilePane('chat-b')], { active: tilePane('chat-b'), id: 'grp-main' })
+        group(['workspace', botPane], { active: botPane, id: 'grp-main' })
       ])
     )
     noteActiveTreeGroup('grp-sessions')
@@ -538,7 +790,8 @@ describe('$focusedStoredSessionId in Bot Mode (#96062)', () => {
   it('the main-zone tile also answers while the tracker sits on the workspace tab itself', () => {
     setWorkspaceScope('bots', 'bot:b')
     $selectedStoredSessionId.set(null)
-    $layoutTree.set(group(['workspace', tilePane('chat-b')], { active: tilePane('chat-b'), id: 'grp-main' }))
+    $sessionTiles.set([{ ownerRoute: botOwner, storedSessionId: 'chat-b' }])
+    $layoutTree.set(group(['workspace', botPane], { active: botPane, id: 'grp-main' }))
     noteActiveTreeGroup('grp-main')
 
     expect($focusedStoredSessionId.get()).toBe('chat-b')

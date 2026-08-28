@@ -87,6 +87,8 @@ import {
   buildBrowserWindowUrl
 } from './browser-windows'
 import { detectBundleSkew } from './bundle-skew'
+import { createComposerPersistenceFileStore } from './composer-persistence-file'
+import { ComposerPersistenceCoordinator, registerComposerQueueDrainIpc } from './composer-queue-drain-ipc'
 import { applyConnectionChange, teardownSshState } from './connection-apply'
 import {
   apiRequestRegistryConnectionId,
@@ -305,7 +307,12 @@ import {
   spliceRegistrySessionRows,
   tagRegistrySessionResponse
 } from './profile-session-routing'
-import { createQuickEntryShortcut, quickEntryWindowBounds, sanitizeQuickEntrySettings } from './quick-entry'
+import {
+  createQuickEntryShortcut,
+  normalizeQuickEntrySubmitPayload,
+  quickEntryWindowBounds,
+  sanitizeQuickEntrySettings
+} from './quick-entry'
 import { type ActiveWork, mergeActiveWork, normalizeActiveWork, quitPromptFor } from './quit-guard'
 import * as remoteLifecycle from './remote-lifecycle'
 import {
@@ -338,8 +345,10 @@ import {
   chatWindowWebPreferences,
   createSessionWindowRegistry,
   instanceWindowBounds,
+  normalizeSessionWindowOwnerRoute,
   SESSION_WINDOW_MIN_HEIGHT,
-  SESSION_WINDOW_MIN_WIDTH
+  SESSION_WINDOW_MIN_WIDTH,
+  sessionWindowRegistryKey
 } from './session-windows'
 import { ensureLoginShellPath } from './shell-path'
 import { createBootstrapCoordinator, sshConfigFingerprint } from './ssh-bootstrap-coordinator'
@@ -12788,7 +12797,11 @@ function focusWindow(win) {
   win.focus()
 }
 
-function spawnSecondaryWindow({ sessionId, watch }: { sessionId?: string; watch?: boolean } = {}) {
+function spawnSecondaryWindow({
+  sessionId,
+  ownerRoute,
+  watch
+}: { sessionId?: string; ownerRoute?: unknown; watch?: boolean } = {}) {
   const icon = getAppIconPath()
 
   const win = new BrowserWindow({
@@ -12850,6 +12863,7 @@ function spawnSecondaryWindow({ sessionId, watch }: { sessionId?: string; watch?
     win,
     buildSessionWindowUrl(sessionId, {
       devServer: DEV_SERVER,
+      ownerRoute,
       rendererIndexPath: DEV_SERVER ? undefined : resolveRendererIndex(),
       watch
     }),
@@ -12859,9 +12873,17 @@ function spawnSecondaryWindow({ sessionId, watch }: { sessionId?: string; watch?
   return win
 }
 
-// Open (or focus) a standalone window for a single chat session.
-function createSessionWindow(sessionId, { watch = false } = {}) {
-  return sessionWindows.openOrFocus(sessionId, () => spawnSecondaryWindow({ sessionId, watch }))
+// Open (or focus) a standalone window for a single exact-owner session.
+function createSessionWindow(
+  sessionId: string,
+  { ownerRoute, watch = false }: { ownerRoute?: unknown; watch?: boolean } = {}
+) {
+  const normalizedOwner = normalizeSessionWindowOwnerRoute(ownerRoute)
+  const key = sessionWindowRegistryKey(sessionId, normalizedOwner)
+
+  return sessionWindows.openOrFocus(key, () =>
+    spawnSecondaryWindow({ sessionId, ownerRoute: normalizedOwner ?? undefined, watch })
+  )
 }
 
 // Popped-out in-app Browser: same webview + address bar as a docked Browser
@@ -13225,13 +13247,24 @@ let hudRestoreMainWindow = false
 // HUD may have switched sessions, or started a new one the app has never
 // seen. Main is the only party that outlives the HUD's renderer, so it holds
 // the id and hands it over in the close broadcast.
-let hudSessionId = null
+let hudSessionId: null | string = null
+
+// Exact New Chat draft identity when hudSessionId is null. HUD-side /new can
+// advance this while the app renderer is hidden; main must retain the latest
+// report after the HUD renderer is gone so the close handoff cannot adopt a
+// stale generation owned by another window.
+let hudNewChatGeneration: null | number | string = null
+
+// Exact registry connection/profile owner for the HUD conversation. Profile
+// alone is ambiguous when two connections expose the same profile/id.
+type HudOwnerRoute = { connectionId: string; mode?: 'local' | 'remote'; profile: string; targetProfile?: string }
+let hudOwnerRoute: HudOwnerRoute | null = null
 
 // The profile the live HUD renderer booted against (rides hudUrl's query
 // string). A renderer adopts its backend once at boot, so a retarget onto a
 // session from a DIFFERENT profile cannot be a same-window `goto` — the HUD
 // must be respawned against the new profile's backend (see openHudWindow).
-let hudProfile = null
+let hudProfile: null | string = null
 
 // A wide, short bar parked near the bottom of the active display — the shape
 // of a game chat frame, and where one belongs. Defaults only: once the user
@@ -13489,7 +13522,12 @@ function hudBounds() {
   return defaultHudBounds(area)
 }
 
-function hudUrl(sessionId, profile) {
+function hudUrl(
+  sessionId: null | string,
+  ownerRoute: HudOwnerRoute | null,
+  profile: null | string,
+  newChatGeneration: null | number | string
+) {
   // The profile rides the query string next to `win=hud` (BEFORE the '#', so
   // HashRouter never sees it). The HUD renderer's gateway boot reads it and
   // adopts that backend instead of the primary — without it, a HUD opened on a
@@ -13497,6 +13535,8 @@ function hudUrl(sessionId, profile) {
   // wrong backend and falls back to the default profile's last session.
   return buildHudWindowUrl(sessionId, {
     devServer: DEV_SERVER,
+    newChatGeneration,
+    ownerRoute,
     profile,
     rendererIndexPath: DEV_SERVER ? undefined : resolveRendererIndex()
   })
@@ -13507,7 +13547,12 @@ function hudUrl(sessionId, profile) {
 // Carries the HUD's session so the app window can re-home onto it on the way
 // out (see hudSessionId).
 function broadcastHudState(open) {
-  const payload = { open, sessionId: hudSessionId }
+  const payload = {
+    newChatGeneration: hudNewChatGeneration,
+    open,
+    ownerRoute: hudOwnerRoute,
+    sessionId: hudSessionId
+  }
 
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed()) {
@@ -13516,7 +13561,12 @@ function broadcastHudState(open) {
   }
 }
 
-function spawnHudWindow(sessionId, profile) {
+function spawnHudWindow(
+  sessionId: null | string,
+  ownerRoute: HudOwnerRoute | null,
+  profile: null | string,
+  newChatGeneration: null | number | string
+) {
   const win = new BrowserWindow({
     ...hudBounds(),
     minWidth: 380,
@@ -13618,7 +13668,7 @@ function spawnHudWindow(sessionId, profile) {
   // Log-only lifecycle (#81290): the HUD is a compact auxiliary surface the
   // user can re-toggle; a dead renderer should be diagnosable, not resurrected.
   installWindowRendererLifecycle(win, { kind: 'hud', callbacks: { log: rememberLog } })
-  loadWindowUrl(win, hudUrl(sessionId, profile), 'HUD')
+  loadWindowUrl(win, hudUrl(sessionId, ownerRoute, profile, newChatGeneration), 'HUD')
 
   return win
 }
@@ -13636,23 +13686,44 @@ function restoreMainWindowFromHud() {
   }
 }
 
-function openHudWindow(sessionId, profile) {
-  const profileKey = typeof profile === 'string' && profile.trim() ? profile.trim() : null
+function latchHudSessionState(
+  sessionId: null | string,
+  ownerRoute: HudOwnerRoute | null,
+  newChatGeneration: null | number | string
+) {
+  hudSessionId = sessionId || null
+  hudOwnerRoute = ownerRoute
+  hudNewChatGeneration = hudSessionId === null ? newChatGeneration || null : null
+}
+
+function openHudWindow(
+  sessionId: null | string,
+  ownerRoute: HudOwnerRoute | null,
+  profile: null | string,
+  newChatGeneration: null | string
+) {
+  const profileKey = ownerRoute?.profile || (typeof profile === 'string' && profile.trim() ? profile.trim() : null)
+
+  const requestedOwnerKey = ownerRoute
+    ? JSON.stringify([ownerRoute.connectionId, ownerRoute.profile])
+    : JSON.stringify([null, profileKey])
+
+  const liveOwnerKey = hudOwnerRoute
+    ? JSON.stringify([hudOwnerRoute.connectionId, hudOwnerRoute.profile])
+    : JSON.stringify([null, hudProfile])
 
   if (hudWindow && !hudWindow.isDestroyed()) {
-    // Pointed at another PROFILE: the live renderer is bound to the old
-    // profile's backend, and a renderer adopts its backend exactly once at
-    // boot — an in-place goto would resolve the id against the wrong backend
-    // (the #82285 fallback). Respawn against the right one.
-    if (profileKey && hudProfile !== profileKey) {
+    // A renderer adopts one exact backend at boot. Different connection OR
+    // profile means respawn; a profile-only equality cannot prove ownership.
+    if (requestedOwnerKey !== liveOwnerKey) {
       const win = hudWindow
       hudWindow = null
       win.removeAllListeners('closed')
       win.destroy()
 
-      hudSessionId = sessionId || null
+      latchHudSessionState(sessionId, ownerRoute, newChatGeneration)
       hudProfile = profileKey
-      hudWindow = spawnHudWindow(sessionId, profileKey)
+      hudWindow = spawnHudWindow(sessionId, ownerRoute, profileKey, newChatGeneration)
       broadcastHudState(true)
       registerHudSnapShortcut()
 
@@ -13660,13 +13731,10 @@ function openHudWindow(sessionId, profile) {
     }
 
     // Already up, but pointed somewhere else — switch it rather than just
-    // raising it. Asking for HUD mode from another tab means "put THIS
-    // conversation in the HUD", and a plain focus leaves the wrong one there.
+    // raising it. The structured payload keeps the exact owner through goto.
     if (sessionId && sessionId !== hudSessionId) {
-      hudSessionId = sessionId
-      hudWindow.webContents.send('hermes:hud:goto', sessionId)
-      // Keep every window's idea of where the HUD is pointed in step, so the
-      // toggle keeps reading "switch" vs "dismiss" correctly.
+      latchHudSessionState(sessionId, ownerRoute, null)
+      hudWindow.webContents.send('hermes:hud:goto', { ownerRoute, sessionId })
       broadcastHudState(true)
     }
 
@@ -13676,9 +13744,9 @@ function openHudWindow(sessionId, profile) {
   }
 
   hudRestoreMainWindow = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible())
-  hudSessionId = sessionId || null
+  latchHudSessionState(sessionId, ownerRoute, newChatGeneration)
   hudProfile = profileKey
-  hudWindow = spawnHudWindow(sessionId, profileKey)
+  hudWindow = spawnHudWindow(sessionId, ownerRoute, profileKey, newChatGeneration)
   broadcastHudState(true)
   registerHudSnapShortcut()
 
@@ -14343,7 +14411,10 @@ ipcMain.handle('hermes:window:openSession', async (_event, sessionId, opts) => {
     return { ok: false, error: 'invalid-session-id' }
   }
 
-  createSessionWindow(sessionId.trim(), { watch: opts?.watch === true })
+  createSessionWindow(sessionId.trim(), {
+    ownerRoute: opts?.ownerRoute,
+    watch: opts?.watch === true
+  })
 
   return { ok: true }
 })
@@ -14466,10 +14537,20 @@ const hudIpc = registerHudIpc({
   openHudWindow,
   closeHudWindow,
   resetHudLayout: resetHudWindowLayout,
-  setHudSessionId: value => {
-    hudSessionId = value
+  setHudSessionState: state => {
+    hudSessionId = state.sessionId
+    hudNewChatGeneration = state.newChatGeneration
+    hudOwnerRoute = state.ownerRoute
   }
 })
+
+registerComposerQueueDrainIpc(
+  ipcMain,
+  undefined,
+  new ComposerPersistenceCoordinator(
+    createComposerPersistenceFileStore(path.join(app.getPath('userData'), 'composer-persistence.v1.json'))
+  )
+)
 
 ipcMain.handle('hermes:bootstrap:reset', async () => {
   // Renderer's "Reload and retry" path. Clear the latched failure and
@@ -16618,9 +16699,9 @@ ipcMain.handle('hermes:quick-entry:settings:set', async (_event, patch) => {
 ipcMain.on('hermes:quick-entry:submit', (_event, payload) => {
   hideQuickEntryWindow()
 
-  const text = typeof payload?.text === 'string' ? payload.text.trim() : ''
+  const submit = normalizeQuickEntrySubmitPayload(payload)
 
-  if (!text) {
+  if (!submit) {
     return
   }
 
@@ -16632,10 +16713,7 @@ ipcMain.on('hermes:quick-entry:submit', (_event, payload) => {
 
   // Deliberately does NOT raise/focus the main window — the user asked to fire
   // a prompt from wherever they were, not to be yanked into the app.
-  mainWindow.webContents.send('hermes:quick-entry:submit', {
-    target: typeof payload?.target === 'string' && payload.target ? payload.target : 'current',
-    text
-  })
+  mainWindow.webContents.send('hermes:quick-entry:submit', submit)
 })
 
 // Primary renderer → main → quick window: gateway connection state + the

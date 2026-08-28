@@ -2,21 +2,48 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   $composerAttachments,
+  $composerNewChatGeneration,
   $voiceConversationStartRequest,
   addComposerAttachment,
+  advanceComposerNewChatGeneration,
+  claimSessionDraft,
   clearSessionDraft,
+  clearSessionDraftIfMatches,
+  clearSessionDraftIfRevision,
   type ComposerAttachment,
   createComposerAttachmentOccurrenceId,
   createComposerAttachmentScope,
   migrateSessionDraft,
+  reloadPersistedDrafts,
   removeComposerAttachment,
   requestVoiceConversationStart,
   SESSION_DRAFTS_STORAGE_KEY,
+  sessionDraftRevision,
   stashSessionDraft,
   takeSessionDraft,
   takeVoiceConversationStart,
   updateComposerAttachment
 } from './composer'
+import {
+  _resetComposerStorageScopeAliasesForTests,
+  encodeComposerStorageScopeKey,
+  registerComposerStorageScopeAlias
+} from './composer-storage-scope'
+
+describe('New Chat storage identities', () => {
+  afterEach(() => $composerNewChatGeneration.set(0))
+
+  it('allocates distinct identities from the same stale cross-window snapshot', () => {
+    $composerNewChatGeneration.set(12)
+    const first = advanceComposerNewChatGeneration()
+
+    // A second renderer initialized before the first write still sees 12.
+    $composerNewChatGeneration.set(12)
+    const second = advanceComposerNewChatGeneration()
+
+    expect(first).not.toBe(second)
+  })
+})
 
 describe('voice conversation start requests', () => {
   it('latches each request until the main composer consumes it once', () => {
@@ -213,6 +240,7 @@ describe('session drafts', () => {
     }
 
     window.localStorage.clear()
+    _resetComposerStorageScopeAliasesForTests()
   })
 
   it('keeps drafts isolated per session scope', () => {
@@ -242,6 +270,55 @@ describe('session drafts', () => {
     >
 
     expect(persisted['session-a']).toBe('survives reload')
+  })
+
+  it('advances the revision when another window replaces a persisted draft', () => {
+    stashSessionDraft('session-a', 'submitted text', [])
+
+    const submittedRevision = sessionDraftRevision('session-a')
+
+    window.localStorage.setItem(SESSION_DRAFTS_STORAGE_KEY, JSON.stringify({ 'session-a': 'newer other-window draft' }))
+    reloadPersistedDrafts()
+
+    expect(sessionDraftRevision('session-a')).toBeGreaterThan(submittedRevision)
+    expect(clearSessionDraftIfRevision('session-a', submittedRevision)).toBe(false)
+    expect(takeSessionDraft('session-a').text).toBe('newer other-window draft')
+  })
+
+  it('does not erase a newer persisted draft when dispatch clears a stale renderer snapshot', () => {
+    stashSessionDraft('session-a', 'submitted text', [])
+    window.localStorage.setItem(SESSION_DRAFTS_STORAGE_KEY, JSON.stringify({ 'session-a': 'newer other-window draft' }))
+
+    expect(clearSessionDraftIfMatches('session-a', 'submitted text', [])).toBeNull()
+    expect(takeSessionDraft('session-a').text).toBe('newer other-window draft')
+    expect(JSON.parse(window.localStorage.getItem(SESSION_DRAFTS_STORAGE_KEY) ?? '{}')).toEqual({
+      'session-a': 'newer other-window draft'
+    })
+  })
+
+  it('preserves attachment-only inactive drafts when another window updates persisted text', () => {
+    stashSessionDraft('session-a', '', [attachment({ id: 'image:a', kind: 'image' })])
+
+    window.localStorage.setItem(SESSION_DRAFTS_STORAGE_KEY, JSON.stringify({ 'session-b': 'other window text' }))
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft('session-a').attachments.map(item => item.id)).toEqual(['image:a'])
+    expect(takeSessionDraft('session-b').text).toBe('other window text')
+  })
+
+  it('reloads a stale persisted source key through its active handoff alias', () => {
+    const owner = { connectionId: 'local', profile: 'default' }
+    const source = encodeComposerStorageScopeKey(owner, null, 4)
+    const destination = encodeComposerStorageScopeKey(owner, 'created-session')
+
+    stashSessionDraft(destination, 'before stale write', [])
+    registerComposerStorageScopeAlias(source, destination)
+    window.localStorage.setItem(SESSION_DRAFTS_STORAGE_KEY, JSON.stringify({ [source]: 'stale window draft' }))
+
+    reloadPersistedDrafts()
+
+    expect(takeSessionDraft(source).text).toBe('stale window draft')
+    expect(takeSessionDraft(destination).text).toBe('stale window draft')
   })
 
   it('evicts empty drafts instead of leaving stale entries behind', () => {
@@ -280,6 +357,16 @@ describe('session drafts', () => {
     clearSessionDraft(tipAfter)
   })
 
+  it('migrates the legacy New Chat draft into a profile-qualified scope', () => {
+    stashSessionDraft(null, 'new chat before profile scoping', [])
+
+    expect(migrateSessionDraft(null, 'profile-a\0__new__')).toBe(true)
+    expect(takeSessionDraft('profile-a\0__new__').text).toBe('new chat before profile scoping')
+    expect(takeSessionDraft(null).text).toBe('')
+
+    clearSessionDraft('profile-a\0__new__')
+  })
+
   it('does not overwrite a non-empty destination draft during migration', () => {
     stashSessionDraft('from', 'old tip draft', [])
     stashSessionDraft('to', 'already typed on new tip', [])
@@ -290,5 +377,19 @@ describe('session drafts', () => {
 
     clearSessionDraft('from')
     clearSessionDraft('to')
+  })
+
+  it('claims a legacy draft once even when the qualified destination is non-empty', () => {
+    stashSessionDraft('stored-1', 'legacy unqualified draft', [])
+    stashSessionDraft('profile-a\0stored-1', 'newer profile A draft', [])
+
+    expect(claimSessionDraft('stored-1', 'profile-a\0stored-1')).toBe(true)
+    expect(takeSessionDraft('profile-a\0stored-1').text).toBe('newer profile A draft')
+    expect(takeSessionDraft('stored-1').text).toBe('')
+
+    expect(claimSessionDraft('stored-1', 'profile-b\0stored-1')).toBe(false)
+    expect(takeSessionDraft('profile-b\0stored-1').text).toBe('')
+
+    clearSessionDraft('profile-a\0stored-1')
   })
 })

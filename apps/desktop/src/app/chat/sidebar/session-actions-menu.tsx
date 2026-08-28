@@ -29,6 +29,7 @@ import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { PROFILE_SWATCHES } from '@/lib/profile-color'
 import { exportSession } from '@/lib/session-export'
+import { ownerQualifiedSessionIdentity, sessionRowIdentityForOwner } from '@/lib/session-row-identity'
 import { activeGateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
 import { $projectTree, moveSessionToProject, projectIdForCwd, projectRootCwd } from '@/store/projects'
@@ -44,6 +45,7 @@ import {
   setSessions
 } from '@/store/session'
 import { $sessionColorOverrides, setSessionColorOverride } from '@/store/session-color'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionTiles, closeAllOpenSessionTiles } from '@/store/session-states'
 import { ackStoredSessionId } from '@/store/session-unread'
 import { canOpenSessionInTerminal, canOpenSessionWindow, openSessionInTerminal } from '@/store/windows'
@@ -98,6 +100,8 @@ export async function renameSessionPreferringRpc(
 interface SessionActions {
   sessionId: string
   title: string
+  /** Exact connection/profile owner captured by the row or tab. */
+  ownerRoute?: SessionOwnerRoute
   pinned?: boolean
   /** Backend-derived read state — drives the Mark as unread/read label. */
   unread?: boolean
@@ -186,6 +190,7 @@ function useSessionActions({
   title,
   pinned = false,
   unread = false,
+  ownerRoute,
   profile,
   onPin,
   onToggleUnread,
@@ -213,8 +218,17 @@ function useSessionActions({
   const selectedStoredSessionId = useStore($selectedStoredSessionId)
   const isRemote = useStore($connection)?.mode === 'remote'
   // The row's finished-unread dot is cleared by opening the session (main or
-  // tile) — this menu item is the explicit escape hatch for the rest.
-  const isUnread = useStore($unreadFinishedSessionIds).includes(sessionId)
+  // tile) — this menu item is the explicit escape hatch for the rest. Exact
+  // owners use the same qualified lineage identity as the dot-state map, so a
+  // same-id twin cannot make this menu offer the wrong action.
+  const transientUnreadIds = useStore($unreadFinishedSessionIds)
+
+  const transientIdentity = ownerRoute
+    ? (sessionRowIdentityForOwner($sessions.get(), sessionId, ownerRoute) ??
+      ownerQualifiedSessionIdentity(ownerRoute.connectionId, ownerRoute.profile, sessionId))
+    : sessionId
+
+  const isUnread = transientUnreadIds.includes(transientIdentity)
 
   // Already showing as a tab somewhere (a tile, or loaded in main — main IS
   // a tab): offering "Open in new tab" again is noise.
@@ -233,10 +247,15 @@ function useSessionActions({
             label: r.openInNewTab,
             onSelect: () => {
               triggerHaptic('selection')
+
               // Stack into the MAIN zone as a tab (center dock; the strip
               // sticky-shows on gain) — the door to the tab bar. Focuses first
               // if the session is already on screen.
-              openSession(sessionId, () => undefined, 'tab')
+              if (ownerRoute) {
+                openSession(sessionId, () => undefined, 'tab', { ownerRoute, workspaceMode: 'sessions' })
+              } else {
+                openSession(sessionId, () => undefined, 'tab')
+              }
             }
           })
         ]
@@ -249,7 +268,12 @@ function useSessionActions({
             label: r.newWindow,
             onSelect: () => {
               triggerHaptic('selection')
-              openSession(sessionId, () => undefined, 'window')
+
+              if (ownerRoute) {
+                openSession(sessionId, () => undefined, 'window', { ownerRoute, workspaceMode: 'sessions' })
+              } else {
+                openSession(sessionId, () => undefined, 'window')
+              }
             }
           })
         ]
@@ -319,8 +343,8 @@ function useSessionActions({
         if (unread || isUnread) {
           // Clear the transient family dot immediately (and ack the persisted
           // watermark/marker so a list refresh doesn't repaint it)…
-          markSessionRead(sessionId)
-          ackStoredSessionId(sessionId)
+          markSessionRead(sessionId, ownerRoute)
+          ackStoredSessionId(sessionId, ownerRoute)
 
           // …and retire the persisted watermark when the row carries one.
           if (unread) {

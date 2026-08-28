@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 
+import type { VoiceOwnerRoute } from '@/lib/voice-client-direct'
 import { playSpeechText } from '@/lib/voice-playback'
 import { ownsAmbientCue } from '@/store/ambient'
 import { notifyError } from '@/store/notifications'
@@ -20,6 +21,8 @@ interface UseAutoSpeakReplies {
   failureLabel: string
   /** Mark the current last reply spoken — shared dedupe with the conversation consumer. */
   markSpoken: () => void
+  /** Exact owner for tile playback; omitted keeps the ambient legacy path. */
+  ownerRoute?: VoiceOwnerRoute
   /** Latest completed assistant reply, or null; `pending` true while still streaming. */
   pendingReply: () => AutoSpeakReply | null
   /** Re-arm on session switch so opening a chat never reads its existing last reply. */
@@ -37,6 +40,7 @@ export function useAutoSpeakReplies({
   conversationActive,
   failureLabel,
   markSpoken,
+  ownerRoute,
   pendingReply,
   sessionId
 }: UseAutoSpeakReplies) {
@@ -45,7 +49,10 @@ export function useAutoSpeakReplies({
   // would never fire on its own replies (and would fire on someone else's).
   const { $messages } = useComposerScope()
   const latest = useRef({ conversationActive, failureLabel, markSpoken, pendingReply })
-  latest.current = { conversationActive, failureLabel, markSpoken, pendingReply }
+
+  useLayoutEffect(() => {
+    latest.current = { conversationActive, failureLabel, markSpoken, pendingReply }
+  }, [conversationActive, failureLabel, markSpoken, pendingReply])
 
   useEffect(() => {
     if (!enabled) {
@@ -55,11 +62,14 @@ export function useAutoSpeakReplies({
     // Don't read whatever reply already sits at the bottom when the toggle flips
     // on (or a chat opens) — consume it so only later replies are spoken.
     latest.current.markSpoken()
+    let active = true
+    let ownershipGeneration = 0
 
     const speakLatest = () => {
       const { conversationActive, failureLabel, markSpoken, pendingReply } = latest.current
+      const playback = $voicePlayback.get()
 
-      if (conversationActive || $voicePlayback.get().status !== 'idle') {
+      if (conversationActive || playback.status !== 'idle') {
         return
       }
 
@@ -70,14 +80,32 @@ export function useAutoSpeakReplies({
       }
 
       markSpoken()
+      const ownOwnershipGeneration = ++ownershipGeneration
       // Only one window voices a given reply when the same chat is open in
       // several (reply.id is the shared backend message id). markSpoken already
       // ran in every window, so peers just stay quiet.
       void ownsAmbientCue(`speak:${reply.id}`).then(owns => {
-        if (owns) {
-          void playSpeechText(reply.text, { messageId: reply.id, source: 'read-aloud' }).catch(error =>
-            notifyError(error, failureLabel)
-          )
+        const currentPlayback = $voicePlayback.get()
+
+        if (
+          owns &&
+          active &&
+          !latest.current.conversationActive &&
+          ownOwnershipGeneration === ownershipGeneration &&
+          currentPlayback.sequence === playback.sequence &&
+          currentPlayback.status === 'idle'
+        ) {
+          const isCurrent = () =>
+            active &&
+            ownOwnershipGeneration === ownershipGeneration &&
+            !latest.current.conversationActive
+
+          void playSpeechText(reply.text, {
+            isCurrent,
+            messageId: reply.id,
+            ownerRoute,
+            source: 'read-aloud'
+          }).catch(error => notifyError(error, failureLabel))
         }
       })
     }
@@ -86,6 +114,10 @@ export function useAutoSpeakReplies({
     // ($voicePlayback → idle), which frees us to read the next held reply.
     const stops = [$messages.subscribe(speakLatest), $voicePlayback.listen(speakLatest)]
 
-    return () => stops.forEach(f => f())
-  }, [$messages, enabled, sessionId])
+    return () => {
+      active = false
+      ownershipGeneration += 1
+      stops.forEach(f => f())
+    }
+  }, [$messages, enabled, ownerRoute, sessionId])
 }

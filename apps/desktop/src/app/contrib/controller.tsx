@@ -46,7 +46,10 @@ import { Download, FileText, LayoutDashboard, PanelBottom, PanelTop, Terminal, U
 import { type KeybindContribution, KEYBINDS_AREA } from '@/lib/keybinds/actions'
 import { TRANSCRIPT_DIRECTIVE_AREA, type TranscriptDirectiveContribution } from '@/lib/transcript-directives'
 import { setYoloEnabled } from '@/lib/yolo-session'
+import { $composerNewChatGeneration, draftTitleFor } from '@/store/composer'
 import { pruneComposerPopoutZones } from '@/store/composer-popout'
+import { resolveComposerStorageOwner } from '@/store/composer-storage-owner'
+import { encodeComposerStorageScopeKey } from '@/store/composer-storage-scope'
 import {
   $fileBrowserOpen,
   $panesFlipped,
@@ -59,6 +62,7 @@ import {
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_MAX_WIDTH
 } from '@/store/layout'
+import { $activeGatewayProfile, resolveNewChatOwnerRoute } from '@/store/profile'
 import { runExportProfileFlow, runImportProfileFlow } from '@/store/profile-share'
 import {
   $reviewOpen,
@@ -68,8 +72,17 @@ import {
   openReview,
   REVIEW_PANE_ID
 } from '@/store/review'
-import { $currentCwd, $selectedStoredSessionId, $sessions, $yoloActive, sessionMatchesStoredId } from '@/store/session'
+import {
+  $connection,
+  $currentCwd,
+  $primarySessionOwnerIntent,
+  $selectedStoredSessionId,
+  $sessions,
+  $yoloActive,
+  getSessionOwnerHint
+} from '@/store/session'
 import { watchSessionPins } from '@/store/session-pin-sync'
+import { knownOwnerForSession } from '@/store/session-states'
 import { watchUnreadWriteGuard } from '@/store/session-unread-remote'
 import { $statusbarVisible } from '@/store/statusbar-prefs'
 import { isBrowserWindow, isHudWindow } from '@/store/windows'
@@ -79,6 +92,7 @@ import type { SessionDragPayload } from '../chat/composer/inline-refs'
 import { watchPreviewTiles } from '../chat/preview-tile'
 import { watchRouteTiles } from '../chat/route-tile'
 import { startSessionDrag } from '../chat/session-drag'
+import { sessionRowForOwner } from '../chat/session-row-owner'
 import {
   SessionTileCloseConfirm,
   stackSessionTilesIntoMain,
@@ -123,6 +137,28 @@ const idle = (node: ReactElement) => <IdleMount>{node}</IdleMount>
 // the loaded primary session; no menu on a fresh draft).
 const wrapWorkspaceTab = (tab: ReactElement) => <WorkspaceTabMenu>{tab}</WorkspaceTabMenu>
 
+export const workspaceDraftScope = (storedSessionId: null | string): string => {
+  const connection = $connection.get()
+
+  const owner = resolveComposerStorageOwner({
+    ambientOwner: {
+      connectionId: connection?.connectionId || (connection?.mode === 'local' ? 'local' : ''),
+      profile: $activeGatewayProfile.get()
+    },
+    isPrimary: true,
+    knownOwner: storedSessionId ? knownOwnerForSession(storedSessionId) : undefined,
+    newChatOwner: storedSessionId === null ? resolveNewChatOwnerRoute() : undefined,
+    primaryIntent: $primarySessionOwnerIntent.get(),
+    selectedSessionId: storedSessionId
+  })
+
+  return encodeComposerStorageScopeKey(
+    owner,
+    storedSessionId,
+    storedSessionId === null ? $composerNewChatGeneration.get() : 0
+  )
+}
+
 /** The `@session` payload for the workspace tab — the loaded primary session,
  *  or null on a fresh draft / full-page view (nothing to link). */
 const workspaceDragPayload = (): SessionDragPayload | null => {
@@ -132,9 +168,30 @@ const workspaceDragPayload = (): SessionDragPayload | null => {
     return null
   }
 
-  const stored = $sessions.get().find(s => sessionMatchesStoredId(s, selected))
+  const ownerIntent = $primarySessionOwnerIntent.get()
 
-  return { id: selected, profile: stored?.profile ?? '', title: stored ? storedSessionTitle(stored) : '' }
+  const ownerRoute = ownerIntent?.storedSessionId === selected ? ownerIntent.ownerRoute : getSessionOwnerHint(selected)
+
+  const stored = sessionRowForOwner($sessions.get(), selected, ownerRoute)
+
+  const connection = $connection.get()
+
+  const owner = resolveComposerStorageOwner({
+    ambientOwner: {
+      connectionId: connection?.connectionId || (connection?.mode === 'local' ? 'local' : ''),
+      profile: $activeGatewayProfile.get()
+    },
+    isPrimary: true,
+    knownOwner: knownOwnerForSession(selected),
+    primaryIntent: ownerIntent,
+    selectedSessionId: selected
+  })
+
+  return {
+    id: selected,
+    profile: stored?.profile ?? owner.profile,
+    title: stored ? storedSessionTitle(stored) : draftTitleFor(workspaceDraftScope(selected)) || NEW_SESSION_TITLE
+  }
 }
 
 // The main tab drags like a session tile — drop it on a composer to link the
@@ -483,7 +540,16 @@ watchUnreadWriteGuard()
 // above, so the pane content never remounts.
 const syncWorkspaceTitle = () => {
   const selected = $selectedStoredSessionId.get()
-  const stored = selected ? $sessions.get().find(s => sessionMatchesStoredId(s, selected)) : null
+  const ownerIntent = $primarySessionOwnerIntent.get()
+
+  const ownerRoute =
+    selected && ownerIntent?.storedSessionId === selected
+      ? ownerIntent.ownerRoute
+      : selected
+        ? getSessionOwnerHint(selected)
+        : undefined
+
+  const stored = selected ? (sessionRowForOwner($sessions.get(), selected, ownerRoute) ?? null) : null
 
   registry.register({
     id: 'workspace',
@@ -501,7 +567,7 @@ const syncWorkspaceTitle = () => {
       // A draft's name lives in its composer, not in any session row, so the
       // label subscribes to it directly — typing renames the tab without
       // re-registering the pane.
-      tabTitle: stored ? undefined : () => <SessionDraftTitle scope={selected} />,
+      tabTitle: stored ? undefined : () => <SessionDraftTitle scope={workspaceDraftScope(selected)} />,
       // Pages aren't tab-able: the main zone's bar stands down while one shows.
       headerVeto: $workspaceIsPage.get(),
       placement: 'main',
@@ -516,6 +582,10 @@ const syncWorkspaceTitle = () => {
 
 $selectedStoredSessionId.listen(syncWorkspaceTitle)
 $sessions.listen(syncWorkspaceTitle)
+$primarySessionOwnerIntent.listen(syncWorkspaceTitle)
+$activeGatewayProfile.listen(syncWorkspaceTitle)
+$composerNewChatGeneration.listen(syncWorkspaceTitle)
+$connection.listen(syncWorkspaceTitle)
 $workspaceIsPage.listen(syncWorkspaceTitle)
 
 // Layout reset collapses every session tile into main as a tab (after the

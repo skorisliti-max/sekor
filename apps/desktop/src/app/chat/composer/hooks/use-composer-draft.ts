@@ -12,6 +12,7 @@ import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { SLASH_COMMAND_RE } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import {
+  claimSessionDraft,
   type ComposerAttachment,
   type ComposerDraftSyncMode,
   onComposerDraftSyncRequest,
@@ -19,7 +20,9 @@ import {
   stashSessionDraft,
   takeSessionDraft
 } from '@/store/composer'
-import { isBrowsingHistory } from '@/store/composer-input-history'
+import { isBrowsingHistory, resetBrowseState } from '@/store/composer-input-history'
+import { migrateQueuedPrompts } from '@/store/composer-queue'
+import { migrateComposerStorageScope } from '@/store/composer-storage-migration'
 import { clearDraftSuggestions, sampleComposerDraft } from '@/store/composer-suggestions'
 
 import {
@@ -30,6 +33,7 @@ import {
 } from '../composer-utils'
 import {
   type ComposerInsertMode,
+  type ComposerTarget,
   focusComposerInput,
   markActiveComposer,
   onComposerFocusRequest,
@@ -45,15 +49,18 @@ import {
   REF_RE,
   renderComposerContents
 } from '../rich-editor'
-import { useComposerScope } from '../scope'
+import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
 interface UseComposerDraftArgs {
+  actionsDisabled?: boolean
   activeQueueSessionKey: string | null
   focusKey: ChatBarProps['focusKey']
   inputDisabled: boolean
+  legacyStorageScopeKeys?: readonly (string | null | undefined)[]
   queueEditRef: RefObject<QueueEditState | null>
   sessionId: string | null | undefined
+  storageMigration?: ChatBarProps['storageMigration']
 }
 
 /**
@@ -67,16 +74,25 @@ interface UseComposerDraftArgs {
  * primitives exposed here.
  */
 export function useComposerDraft({
+  actionsDisabled = false,
   activeQueueSessionKey,
   focusKey,
   inputDisabled,
+  legacyStorageScopeKeys,
   queueEditRef,
-  sessionId
+  sessionId,
+  storageMigration
 }: UseComposerDraftArgs) {
   const aui = useAui()
   const composerRuntime = useComposerRuntime()
   // Which composer this is on the focus bus + which attachment set it owns.
   const { attachments: attachmentScope, target } = useComposerScope()
+  const surfaceId = useComposerSurfaceId()
+  const actionsDisabledRef = useRef(actionsDisabled)
+
+  useLayoutEffect(() => {
+    actionsDisabledRef.current = actionsDisabled
+  }, [actionsDisabled])
 
   // Coarse edges only — these flip rarely (empty↔non-empty, the `?` help sigil,
   // steerable-vs-slash), so typing within a line costs no render.
@@ -108,25 +124,29 @@ export function useComposerDraft({
   const pendingDraftPersistRef = useRef<{ scope: string | null; text: string } | null>(null)
   const draftPersistTimerRef = useRef<number | undefined>(undefined)
   const activeQueueSessionKeyRef = useRef(activeQueueSessionKey)
-  activeQueueSessionKeyRef.current = activeQueueSessionKey
-  // Owned only by the swap effect below — unlike activeQueueSessionKeyRef this
-  // does NOT update on every render, so it always reflects the session whose
-  // text is actually loaded in the editor. Async work (debounce timers,
-  // pagehide flush) must persist against this, not the render-time ref, or a
-  // session switch mid-flight files one session's draft under another's key
-  // (#54527).
+  // Owned only by the swap effect below — activeQueueSessionKeyRef publishes in
+  // a layout effect so an abandoned render cannot retarget visible callbacks.
+  // draftScopeRef reflects the session whose text is actually loaded in the
+  // editor. Async work (debounce timers, pagehide flush) persists against it.
   const draftScopeRef = useRef(activeQueueSessionKey)
-  const sessionIdRef = useRef(sessionId)
-  sessionIdRef.current = sessionId
+  const historySessionByScopeRef = useRef(new Map<string | null, string | null>())
   const queueEditStateRef = useRef<QueueEditState | null>(queueEditRef.current)
-  queueEditStateRef.current = queueEditRef.current
+
+  useLayoutEffect(() => {
+    activeQueueSessionKeyRef.current = activeQueueSessionKey
+    queueEditStateRef.current = queueEditRef.current
+
+    if (!actionsDisabled) {
+      historySessionByScopeRef.current.set(activeQueueSessionKey, sessionId ?? null)
+    }
+  }, [actionsDisabled, activeQueueSessionKey, queueEditRef, sessionId])
 
   const [focusRequestId, setFocusRequestId] = useState(0)
 
   const focusInput = useCallback(() => {
-    focusComposerInput(editorRef.current)
-    markActiveComposer(target)
-  }, [target])
+    markActiveComposer(target, surfaceId ?? undefined)
+    focusComposerInput(editorRef.current, surfaceId ? { surfaceId, target } : undefined)
+  }, [surfaceId, target])
 
   const requestMainFocus = useCallback(() => {
     setFocusRequestId(id => id + 1)
@@ -194,14 +214,16 @@ export function useComposerDraft({
   // resolving to a dead tile and every routed focus/insert request is dropped.
   // (Heal-to-visible in focus.ts covers the keep-alive-tab case where the pane
   // stays mounted behind the front tab; this covers true unmounts.)
-  useEffect(() => () => releaseActiveComposer(target), [target])
+  useEffect(() => () => releaseActiveComposer(target, surfaceId ?? undefined), [surfaceId, target])
 
   useEffect(() => {
     if (inputDisabled) {
       return undefined
     }
 
-    const offFocus = onComposerFocusRequest(({ target: requested, typeChar }) => {
+    const address = surfaceId ? { surfaceId, target } : null
+
+    const handleFocus = ({ target: requested, typeChar }: { target: ComposerTarget; typeChar?: string }) => {
       if (requested !== target) {
         return
       }
@@ -214,22 +236,28 @@ export function useComposerDraft({
       }
 
       setFocusRequestId(id => id + 1)
-    })
+    }
 
-    const offInsert = onComposerInsertRequest(({ mode, target: requested, text }) => {
-      if (requested === target) {
+    const handleInsert = ({ mode, target: requested, text }: { mode: ComposerInsertMode; target: ComposerTarget; text: string }) => {
+      if (!actionsDisabledRef.current && requested === target) {
         appendExternalText(text, mode)
       }
-    })
+    }
+
+    const offFocus = address ? onComposerFocusRequest(address, handleFocus) : onComposerFocusRequest(handleFocus)
+    const offInsert = address ? onComposerInsertRequest(address, handleInsert) : onComposerInsertRequest(handleInsert)
 
     return () => {
       offFocus()
       offInsert()
     }
-  }, [appendExternalText, inputDisabled, paintDraft, target])
+  }, [appendExternalText, inputDisabled, paintDraft, surfaceId, target])
 
-  const stashAt = (scope: string | null, text = draftRef.current, attachments = attachmentScope.$attachments.get()) =>
-    stashSessionDraft(scope, text, attachments)
+  const stashAt = useCallback(
+    (scope: string | null, text = draftRef.current, attachments = attachmentScope.$attachments.get()) =>
+      stashSessionDraft(scope, text, attachments),
+    [attachmentScope]
+  )
 
   const loadIntoComposer = (text: string, attachments: ComposerAttachment[]) => {
     // Diagnostic breadcrumb for #59305-class reports: identifies WHAT kind of
@@ -301,9 +329,10 @@ export function useComposerDraft({
     const sync = () => {
       const text = composerRuntime.getState().text
       draftRef.current = text
+      const historySessionId = historySessionByScopeRef.current.get(draftScopeRef.current) ?? null
       // Composer suggestion pills for THIS session's draft (debounced +
       // change-gated in the bus — this is just a timer reset).
-      sampleComposerDraft(sessionIdRef.current ?? null, text)
+      sampleComposerDraft(historySessionId, text)
 
       const editor = editorRef.current
 
@@ -311,7 +340,7 @@ export function useComposerDraft({
         renderComposerContents(editor, text, { trailingCommitted: true })
       }
 
-      if (isBrowsingHistory(sessionIdRef.current) || queueEditRef.current) {
+      if (isBrowsingHistory(historySessionId) || queueEditRef.current) {
         return
       }
 
@@ -340,7 +369,7 @@ export function useComposerDraft({
       unsubscribe()
       window.clearTimeout(draftPersistTimerRef.current)
     }
-  }, [composerRuntime, queueEditRef])
+  }, [composerRuntime, queueEditRef, stashAt])
 
   const insertText = (text: string) => {
     const base = draftRef.current
@@ -374,15 +403,46 @@ export function useComposerDraft({
   // Latest-closure ref so the once-only subscription always calls the current
   // insertInlineRefs without re-subscribing every render.
   const insertInlineRefsRef = useRef(insertInlineRefs)
-  insertInlineRefsRef.current = insertInlineRefs
+
+  useLayoutEffect(() => {
+    insertInlineRefsRef.current = insertInlineRefs
+  })
 
   useEffect(() => {
-    return onComposerInsertRefsRequest(({ refs, target: requested }) => {
-      if (requested === target) {
+    const handleInsertRefs = ({ refs, target: requested }: { refs: InlineRefInput[]; target: ComposerTarget }) => {
+      if (!actionsDisabledRef.current && requested === target) {
         insertInlineRefsRef.current(refs)
       }
-    })
-  }, [target])
+    }
+
+    return surfaceId
+      ? onComposerInsertRefsRequest({ surfaceId, target }, handleInsertRefs)
+      : onComposerInsertRefsRequest(handleInsertRefs)
+  }, [surfaceId, target])
+
+  // Storage re-homes are explicit events, not inferred from arbitrary key
+  // inequality. React runs the outgoing scope cleanup first (stashing the last
+  // editor snapshot), then this layout effect moves the complete persistent
+  // state before the incoming scope's layout effect takes and paints it.
+  const migrationFromKey = storageMigration?.fromKey
+  const migrationToKey = storageMigration?.toKey
+
+  useLayoutEffect(() => {
+    for (const legacyKey of legacyStorageScopeKeys ?? []) {
+      if (legacyKey !== undefined && legacyKey !== activeQueueSessionKey) {
+        claimSessionDraft(legacyKey, activeQueueSessionKey)
+        migrateQueuedPrompts(legacyKey, activeQueueSessionKey)
+      }
+    }
+  }, [activeQueueSessionKey, legacyStorageScopeKeys])
+
+  useLayoutEffect(() => {
+    if (!migrationFromKey || !migrationToKey || migrationToKey !== activeQueueSessionKey) {
+      return
+    }
+
+    migrateComposerStorageScope(migrationFromKey, migrationToKey)
+  }, [activeQueueSessionKey, migrationFromKey, migrationToKey])
 
   // Per-thread draft swap — the composer's only session coupling. Lifecycle
   // never clears composer state; this effect alone stashes on leave, restores
@@ -398,6 +458,8 @@ export function useComposerDraft({
   // window by running before paint.
 
   useLayoutEffect(() => {
+    const historySessionByScope = historySessionByScopeRef.current
+
     // A pending debounce timer from the outgoing session is now stale — its
     // scope was correct when scheduled, but the authoritative stash below
     // (and the cleanup on the way out) already covers that text. Letting it
@@ -412,18 +474,26 @@ export function useComposerDraft({
     return () => {
       const latestText = syncDraftFromEditor()
       const editing = queueEditStateRef.current
+      const historySessionId = historySessionByScope.get(activeQueueSessionKey) ?? null
+      const browsingHistory = isBrowsingHistory(historySessionId)
 
       if (editing?.sessionKey === activeQueueSessionKey) {
         stashAt(activeQueueSessionKey, editing.draft, editing.attachments)
-      } else if (!isBrowsingHistory(sessionId)) {
+      } else if (!browsingHistory) {
         stashAt(activeQueueSessionKey, latestText)
       }
+
+      if (browsingHistory) {
+        resetBrowseState(historySessionId)
+      }
+
+      historySessionByScope.delete(activeQueueSessionKey)
 
       // Withdraw the outgoing session's draft suggestions (and any pending
       // sample timer). The incoming session re-earns its own from the draft
       // restore above — without this a leaving session's "Add GitHub" pill
       // lingers in the map and re-appears stale on the way back.
-      clearDraftSuggestions(sessionIdRef.current)
+      clearDraftSuggestions(historySessionId)
     }
   }, [activeQueueSessionKey]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -447,7 +517,10 @@ export function useComposerDraft({
   }
 
   const syncDraftRef = useRef(syncDraft)
-  syncDraftRef.current = syncDraft
+
+  useLayoutEffect(() => {
+    syncDraftRef.current = syncDraft
+  })
 
   useEffect(
     () =>
@@ -466,8 +539,9 @@ export function useComposerDraft({
     const flushPendingDraftPersist = () => {
       const scope = draftScopeRef.current
       const editing = queueEditStateRef.current
+      const historySessionId = historySessionByScopeRef.current.get(scope) ?? null
 
-      if (editing?.sessionKey === scope || isBrowsingHistory(sessionIdRef.current)) {
+      if (editing?.sessionKey === scope || isBrowsingHistory(historySessionId)) {
         return
       }
 
@@ -482,7 +556,7 @@ export function useComposerDraft({
       window.removeEventListener('pagehide', flushPendingDraftPersist)
       flushPendingDraftPersist()
     }
-  }, [syncDraftFromEditor])
+  }, [stashAt, syncDraftFromEditor])
 
   return {
     activeQueueSessionKeyRef,
@@ -497,7 +571,6 @@ export function useComposerDraft({
     isSteerableText,
     loadIntoComposer,
     requestMainFocus,
-    sessionIdRef,
     setComposerText,
     stashAt,
     syncDraftFromEditor

@@ -1,18 +1,20 @@
 import { JsonRpcGatewayError } from '@hermes/shared'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import type { MutableRefObject } from 'react'
-import { useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getSession } from '@/hermes'
 import { textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $composerAttachments, $composerDraft, type ComposerAttachment, setComposerDraft } from '@/store/composer'
-import { $queuedPromptsBySession, getQueuedPrompts } from '@/store/composer-queue'
+import { $queuedPromptsBySession, enqueueQueuedPrompt, getQueuedPrompts } from '@/store/composer-queue'
+import { encodeComposerStorageScopeKey } from '@/store/composer-storage-scope'
 import { requestGatewayForAgent } from '@/store/gateway'
 import { $goalsBySession, setSessionGoal } from '@/store/goals'
 import { $hudMode } from '@/store/hud'
 import { $notifications, clearNotifications } from '@/store/notifications'
+import { $readOnlyStoredTranscripts, markStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $busy,
   $connection,
@@ -26,12 +28,12 @@ import {
   setMessages,
   setSessions
 } from '@/store/session'
-import { dropSessionState, publishSessionState } from '@/store/session-states'
+import { $sessionTiles, dropSessionState, publishSessionState } from '@/store/session-states'
 import { $wakeWord, resetWakeWordState } from '@/store/wake-word'
 import type { SessionInfo } from '@/types/hermes'
 
 import { clearSingleFlightSessionResumeState } from './single-flight-resume'
-import type { SubmitTextOptions } from './utils'
+import type { ComposerSessionCreatedForSend, CreatedBackendSessionForSend, SubmitTextOptions } from './utils'
 
 import { uploadComposerAttachment, usePromptActions } from '.'
 
@@ -40,6 +42,10 @@ import { uploadComposerAttachment, usePromptActions } from '.'
 // never-settling in-flight promise from one test into the next.
 beforeEach(() => {
   clearSingleFlightSessionResumeState()
+  window.localStorage.removeItem('hermes.desktop.composerQueue.v1')
+  window.localStorage.removeItem('hermes.desktop.composerQueueParks.v1')
+  $queuedPromptsBySession.set({})
+  $readOnlyStoredTranscripts.set(new Set())
 })
 
 vi.mock('@/hermes', () => ({
@@ -115,6 +121,7 @@ function Harness({
   onUpdateState,
   onReady,
   onSeedState,
+  onSessionCreatedForSend,
   openMemoryGraph,
   refreshSessions,
   requestGateway,
@@ -140,6 +147,7 @@ function Harness({
   ) => void
   onReady: (handle: HarnessHandle) => void
   onSeedState?: (state: Record<string, unknown>) => void
+  onSessionCreatedForSend?: (created: ComposerSessionCreatedForSend) => void
   openMemoryGraph?: () => void
   refreshSessions: () => Promise<void>
   requestGateway: <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
@@ -151,7 +159,10 @@ function Harness({
   selectedStoredSessionIdRef?: MutableRefObject<string | null>
   storedSessionId?: null | string
   activeSessionId?: null | string
-  createBackendSessionForSend?: (preview?: null | string) => Promise<null | string>
+  createBackendSessionForSend?: (
+    preview?: null | string,
+    onCreated?: (created: CreatedBackendSessionForSend) => void
+  ) => Promise<null | string>
 }) {
   const localActiveSessionIdRef = useRef<string | null>(
     activeSessionId === undefined ? RUNTIME_SESSION_ID : activeSessionId
@@ -159,9 +170,11 @@ function Harness({
 
   const activeSessionIdRef = activeSessionIdRefProp ?? localActiveSessionIdRef
 
-  const selectedStoredSessionIdRef: MutableRefObject<string | null> = selectedStoredSessionIdRefProp ?? {
-    current: storedSessionId === undefined ? RUNTIME_SESSION_ID : storedSessionId
-  }
+  const localSelectedStoredSessionIdRef = useRef<string | null>(
+    storedSessionId === undefined ? RUNTIME_SESSION_ID : storedSessionId
+  )
+
+  const selectedStoredSessionIdRef = selectedStoredSessionIdRefProp ?? localSelectedStoredSessionIdRef
 
   const defaultStoredSessionId = storedSessionId === undefined ? RUNTIME_SESSION_ID : storedSessionId
   const defaultRuntimeSessionId = activeSessionId === undefined ? RUNTIME_SESSION_ID : activeSessionId
@@ -185,17 +198,46 @@ function Harness({
     interimBoundaryPending: false
   } as never)
 
+  const createSessionForSend = useCallback(
+    async (preview?: null | string, onCreated?: (created: CreatedBackendSessionForSend) => void) => {
+      let metadataEmitted = false
+
+      const capture = (created: CreatedBackendSessionForSend) => {
+        metadataEmitted = true
+        onCreated?.(created)
+      }
+
+      const runtimeSessionId = createBackendSessionForSend
+        ? await createBackendSessionForSend(preview, capture)
+        : RUNTIME_SESSION_ID
+
+      // Legacy test doubles predate the immutable metadata callback. Production
+      // useSessionActions always emits it before returning.
+      if (runtimeSessionId && !metadataEmitted) {
+        onCreated?.({
+          owner: null,
+          runtimeSessionId,
+          storedSessionId: activeSessionIdRef.current === runtimeSessionId ? selectedStoredSessionIdRef.current : null
+        })
+      }
+
+      return runtimeSessionId
+    },
+    [activeSessionIdRef, createBackendSessionForSend, selectedStoredSessionIdRef]
+  )
+
   const actions = usePromptActions({
     activeSessionId: activeSessionId === undefined ? RUNTIME_SESSION_ID : activeSessionId,
     activeSessionIdRef,
     branchCurrentSession: async () => true,
     busyRef: localBusyRef,
-    createBackendSessionForSend: createBackendSessionForSend ?? (async () => RUNTIME_SESSION_ID),
+    createBackendSessionForSend: createSessionForSend,
     getRoutedStoredSessionId: getRoutedStoredSessionId ?? (() => null),
     getRuntimeIdForStoredSession: getRuntimeIdForStoredSession ?? (() => null),
     getRouteToken: getRouteToken ?? (() => 'token'),
     handleSkinCommand: () => '',
     openMemoryGraph: openMemoryGraph ?? (() => undefined),
+    onSessionCreatedForSend,
     refreshSessions,
     requestGateway,
     resumeStoredSession: resumeStoredSession ?? (() => undefined),
@@ -214,39 +256,216 @@ function Harness({
     }
   })
 
+  const { cancelRun, editMessage, redirectPrompt, reloadFromMessage, restoreToMessage, steerPrompt, submitText } =
+    actions
+
   useEffect(() => {
     onReady({
       activeSessionIdRef,
-      cancelRun: (...args: Parameters<typeof actions.cancelRun>) =>
-        act(async () => actions.cancelRun(...args)) as Promise<void>,
-      editMessage: (...args: Parameters<typeof actions.editMessage>) =>
-        act(async () => actions.editMessage(...args)) as Promise<void>,
-      reloadFromMessage: (...args: Parameters<typeof actions.reloadFromMessage>) =>
-        act(async () => actions.reloadFromMessage(...args)) as Promise<void>,
-      restoreToMessage: (...args: Parameters<typeof actions.restoreToMessage>) =>
-        act(async () => actions.restoreToMessage(...args)) as Promise<void>,
-      redirectPrompt: (...args: Parameters<typeof actions.redirectPrompt>) =>
-        act(async () => actions.redirectPrompt(...args)) as Promise<boolean>,
-      steerPrompt: (...args: Parameters<typeof actions.steerPrompt>) =>
-        act(async () => actions.steerPrompt(...args)) as Promise<boolean>,
-      submitTextRaw: actions.submitText,
-      submitText: (...args: Parameters<typeof actions.submitText>) =>
-        act(async () => actions.submitText(...args)) as Promise<boolean>
+      cancelRun: (...args: Parameters<typeof cancelRun>) => act(async () => cancelRun(...args)) as Promise<void>,
+      editMessage: (...args: Parameters<typeof editMessage>) => act(async () => editMessage(...args)) as Promise<void>,
+      reloadFromMessage: (...args: Parameters<typeof reloadFromMessage>) =>
+        act(async () => reloadFromMessage(...args)) as Promise<void>,
+      restoreToMessage: (...args: Parameters<typeof restoreToMessage>) =>
+        act(async () => restoreToMessage(...args)) as Promise<void>,
+      redirectPrompt: (...args: Parameters<typeof redirectPrompt>) =>
+        act(async () => redirectPrompt(...args)) as Promise<boolean>,
+      steerPrompt: (...args: Parameters<typeof steerPrompt>) =>
+        act(async () => steerPrompt(...args)) as Promise<boolean>,
+      submitTextRaw: (...args: Parameters<typeof submitText>) => submitText(...args),
+      submitText: (...args: Parameters<typeof submitText>) => act(async () => submitText(...args)) as Promise<boolean>
     })
   }, [
-    actions.cancelRun,
-    actions.editMessage,
-    actions.reloadFromMessage,
-    actions.restoreToMessage,
-    actions.redirectPrompt,
-    actions.steerPrompt,
-    actions.submitText,
     activeSessionIdRef,
-    onReady
+    cancelRun,
+    editMessage,
+    onReady,
+    redirectPrompt,
+    reloadFromMessage,
+    restoreToMessage,
+    steerPrompt,
+    submitText
   ])
 
   return null
 }
+
+describe('usePromptActions fresh-session composer handoff', () => {
+  it('emits immutable source and destination scopes after the first send creates a session', async () => {
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const onSessionCreatedForSend = vi.fn()
+    const owner = { connectionId: 'remote-owner', profile: 'profile-b' }
+    const sourceScope = encodeComposerStorageScopeKey(owner, null, '11111111-1111-4111-8111-111111111111')
+    const destinationScope = encodeComposerStorageScopeKey(owner, 'stored-created')
+
+    const createBackendSessionForSend = vi.fn(async (_preview, onCreated) => {
+      activeSessionIdRef.current = 'runtime-created'
+      selectedStoredSessionIdRef.current = 'stored-created'
+      onCreated?.({ owner, runtimeSessionId: 'runtime-created', storedSessionId: 'stored-created' })
+
+      return 'runtime-created'
+    })
+
+    const requestGateway = vi.fn(async () => ({ accepted: true }) as never)
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        activeSessionIdRef={activeSessionIdRef}
+        createBackendSessionForSend={createBackendSessionForSend}
+        onReady={next => (handle = next)}
+        onSessionCreatedForSend={onSessionCreatedForSend}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={null}
+      />
+    )
+
+    await expect(handle!.submitText('first prompt', { composerStorageScope: sourceScope })).resolves.toBe(true)
+
+    expect(createBackendSessionForSend).toHaveBeenCalledOnce()
+    expect(onSessionCreatedForSend).toHaveBeenCalledOnce()
+    expect(onSessionCreatedForSend).toHaveBeenCalledWith({
+      fromScopeKey: sourceScope,
+      runtimeSessionId: 'runtime-created',
+      storedSessionId: 'stored-created',
+      toScopeKey: destinationScope
+    })
+  })
+
+  it('emits the storage handoff before post-create work lets the create promise settle', async () => {
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const onSessionCreatedForSend = vi.fn()
+    const owner = { connectionId: 'remote-owner', profile: 'profile-b' }
+    const sourceScope = encodeComposerStorageScopeKey(owner, null, '33333333-3333-4333-8333-333333333333')
+    let releaseCreate: (() => void) | undefined
+
+    const createBackendSessionForSend = vi.fn(async (_preview, onCreated) => {
+      activeSessionIdRef.current = 'runtime-created'
+      selectedStoredSessionIdRef.current = 'stored-created'
+      onCreated?.({ owner, runtimeSessionId: 'runtime-created', storedSessionId: 'stored-created' })
+      await new Promise<void>(resolve => {
+        releaseCreate = resolve
+      })
+
+      return 'runtime-created'
+    })
+
+    const requestGateway = vi.fn(async () => ({ accepted: true }) as never)
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        activeSessionIdRef={activeSessionIdRef}
+        createBackendSessionForSend={createBackendSessionForSend}
+        onReady={next => (handle = next)}
+        onSessionCreatedForSend={onSessionCreatedForSend}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={null}
+      />
+    )
+
+    const submitting = handle!.submitText('first prompt', { composerStorageScope: sourceScope })
+
+    await waitFor(() => expect(releaseCreate).toBeTypeOf('function'))
+    expect(onSessionCreatedForSend).toHaveBeenCalledOnce()
+
+    releaseCreate?.()
+    await expect(submitting).resolves.toBe(true)
+  })
+
+  it('does not adopt an existing chat that reuses the created runtime id after create', async () => {
+    const activeSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const selectedStoredSessionIdRef: MutableRefObject<string | null> = { current: null }
+    const onSessionCreatedForSend = vi.fn()
+    const owner = { connectionId: 'remote-owner', profile: 'profile-b' }
+    const sourceScope = encodeComposerStorageScopeKey(owner, null, '22222222-2222-4222-8222-222222222222')
+    let routedStoredSessionId: string | null = null
+
+    const createBackendSessionForSend = vi.fn(async (_preview, onCreated) => {
+      activeSessionIdRef.current = 'runtime-reused'
+      selectedStoredSessionIdRef.current = 'stored-created'
+      onCreated?.({ owner, runtimeSessionId: 'runtime-reused', storedSessionId: 'stored-created' })
+      // User opens an existing chat whose backend reuses the same runtime text.
+      selectedStoredSessionIdRef.current = 'stored-existing'
+      routedStoredSessionId = 'stored-existing'
+
+      return 'runtime-reused'
+    })
+
+    const requestGateway = vi.fn(async () => ({ accepted: true }) as never)
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        activeSessionIdRef={activeSessionIdRef}
+        createBackendSessionForSend={createBackendSessionForSend}
+        getRoutedStoredSessionId={() => routedStoredSessionId}
+        onReady={next => (handle = next)}
+        onSessionCreatedForSend={onSessionCreatedForSend}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        selectedStoredSessionIdRef={selectedStoredSessionIdRef}
+        storedSessionId={null}
+      />
+    )
+
+    await expect(handle!.submitText('first prompt', { composerStorageScope: sourceScope })).resolves.toBe(false)
+
+    expect(onSessionCreatedForSend).toHaveBeenCalledOnce()
+    expect(requestGateway).not.toHaveBeenCalledWith('prompt.submit', expect.anything(), expect.anything())
+  })
+})
+
+describe('usePromptActions read-only exact-owner gate', () => {
+  afterEach(cleanup)
+
+  it('blocks the exact read-only owner without treating a duplicate owner as read-only', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    const sharedStoredId = 'stored-shared-read-only'
+    const requestGateway = vi.fn(async () => ({ accepted: true }) as never)
+
+    markStoredTranscriptReadOnly(sharedStoredId, ownerA)
+    vi.mocked(requestGatewayForAgent).mockImplementation(async () => ({ accepted: true }) as never)
+
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        activeSessionId="runtime-shared"
+        onReady={next => (handle = next)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={sharedStoredId}
+      />
+    )
+
+    await expect(
+      handle!.submitText('must stay blocked on owner A', {
+        composerStorageScope: encodeComposerStorageScopeKey(ownerA, sharedStoredId),
+        sessionId: 'runtime-shared',
+        storedSessionId: sharedStoredId
+      })
+    ).resolves.toBe(false)
+
+    await expect(
+      handle!.submitText('owner B remains live', {
+        composerStorageScope: encodeComposerStorageScopeKey(ownerB, sharedStoredId),
+        sessionId: 'runtime-shared',
+        storedSessionId: sharedStoredId
+      })
+    ).resolves.toBe(true)
+  })
+})
 
 describe('usePromptActions /title', () => {
   beforeEach(() => {
@@ -1348,6 +1567,56 @@ describe('usePromptActions slash.exec dispatch payloads', () => {
     $queuedPromptsBySession.set({})
   })
 
+  it('queues a busy slash kickoff on the mounted canonical owner scope when duplicate ids exist', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    const sharedStoredId = 'stored-shared'
+    const ownerAQueueKey = encodeComposerStorageScopeKey(ownerA, sharedStoredId)
+    const ownerBQueueKey = encodeComposerStorageScopeKey(ownerB, sharedStoredId)
+    const runtimeId = 'rt-owner-b'
+
+    setSessions([
+      sessionInfo({ connection_id: ownerA.connectionId, id: sharedStoredId, profile: ownerA.profile }),
+      sessionInfo({ connection_id: ownerB.connectionId, id: sharedStoredId, profile: ownerB.profile })
+    ])
+    publishSessionState(runtimeId, {
+      ...createClientSessionState(sharedStoredId),
+      busy: true
+    })
+
+    const dispatch = async (method: string) =>
+      (method === 'slash.exec'
+        ? { type: 'skill', name: 'work', message: 'expanded owner B skill body', display: '/work fix owner B' }
+        : {}) as never
+
+    const ambientRequest = vi.fn(dispatch)
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method) => dispatch(method))
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId="foreground-runtime"
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={ambientRequest}
+        storedSessionId="foreground-stored"
+      />
+    )
+
+    await handle!.submitText('/work fix owner B', {
+      composerStorageScope: ownerBQueueKey,
+      sessionId: runtimeId,
+      storedSessionId: sharedStoredId
+    })
+
+    expect(getQueuedPrompts(ownerBQueueKey).map(entry => entry.text)).toEqual(['expanded owner B skill body'])
+    expect(getQueuedPrompts(ownerAQueueKey)).toEqual([])
+    expect(getQueuedPrompts(sharedStoredId)).toEqual([])
+
+    dropSessionState(runtimeId)
+    $queuedPromptsBySession.set({})
+  })
+
   it('gates the busy queue on the TARGET session, not the foreground busy flag', async () => {
     // `busyRef` is the FOREGROUND view's busy flag; a slash command runs against
     // the session `resolveTargetSessionId` picked, which is frequently not the
@@ -1774,6 +2043,7 @@ describe('usePromptActions submit / queue drain semantics', () => {
   afterEach(() => {
     cleanup()
     $connection.set(null)
+    $sessionTiles.set([])
     vi.mocked(requestGatewayForAgent).mockReset()
     vi.restoreAllMocks()
   })
@@ -1806,6 +2076,453 @@ describe('usePromptActions submit / queue drain semantics', () => {
       1_800_000
     )
     expect(ambientRequest).not.toHaveBeenCalled()
+  })
+
+  it('fails closed instead of consuming a queued slash when its runtime belongs to the duplicate owner', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    const sharedStoredId = 'stored-shared'
+    const ownerBQueueKey = encodeComposerStorageScopeKey(ownerB, sharedStoredId)
+    const queued = { attachments: [], text: '/work stay on owner B' }
+
+    setSessions([
+      sessionInfo({ connection_id: ownerA.connectionId, id: sharedStoredId, profile: ownerA.profile }),
+      sessionInfo({ connection_id: ownerB.connectionId, id: sharedStoredId, profile: ownerB.profile })
+    ])
+    enqueueQueuedPrompt(ownerBQueueKey, queued)
+    $sessionTiles.set([
+      { ownerRoute: ownerA, runtimeId: 'rt-owner-a', storedSessionId: sharedStoredId },
+      { ownerRoute: ownerB, runtimeId: 'rt-owner-b', storedSessionId: sharedStoredId }
+    ])
+    publishSessionState('rt-owner-a', createClientSessionState(sharedStoredId))
+    publishSessionState('rt-owner-b', createClientSessionState(sharedStoredId))
+
+    const ambientRequest = vi.fn(async () => ({ type: 'exec', output: 'wrong owner executed' }) as never)
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({ type: 'exec', output: 'wrong owner executed' } as never)
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        getRuntimeIdForStoredSession={() => 'rt-owner-b'}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={ambientRequest}
+        storedSessionId={null}
+      />
+    )
+
+    const accepted = await handle!.submitText(queued.text, {
+      composerStorageScope: ownerBQueueKey,
+      fromQueue: true,
+      sessionId: 'rt-owner-a',
+      storedSessionId: sharedStoredId
+    })
+
+    expect(accepted).toBe(false)
+    expect(ambientRequest).not.toHaveBeenCalled()
+    expect(requestGatewayForAgent).not.toHaveBeenCalled()
+    expect(getQueuedPrompts(ownerBQueueKey).map(entry => entry.text)).toEqual([queued.text])
+
+    dropSessionState('rt-owner-a')
+    dropSessionState('rt-owner-b')
+  })
+
+  it.each([
+    [
+      'send',
+      '/audit-only',
+      { message: 'expanded queued send', type: 'send' },
+      'expanded queued send'
+    ],
+    [
+      'skill',
+      '/work stay on owner B',
+      {
+        display: '/work stay on owner B',
+        message: 'expanded queued skill',
+        name: 'work',
+        type: 'skill'
+      },
+      'expanded queued skill'
+    ]
+  ] as const)(
+    'accepts a queued %s slash from its exact duplicate-owner tile despite the bare runtime map collision',
+    async (_kind, command, dispatch, expandedText) => {
+      const ownerA = { connectionId: 'source-a', profile: 'worker' }
+      const ownerB = { connectionId: 'source-b', profile: 'worker' }
+      const sharedStoredId = 'stored-shared'
+      const ownerBQueueKey = encodeComposerStorageScopeKey(ownerB, sharedStoredId)
+
+      setSessions([
+        sessionInfo({ connection_id: ownerA.connectionId, id: sharedStoredId, profile: ownerA.profile }),
+        sessionInfo({ connection_id: ownerB.connectionId, id: sharedStoredId, profile: ownerB.profile })
+      ])
+      $sessionTiles.set([
+        { ownerRoute: ownerA, runtimeId: 'rt-owner-a', storedSessionId: sharedStoredId },
+        { ownerRoute: ownerB, runtimeId: 'rt-owner-b', storedSessionId: sharedStoredId }
+      ])
+      enqueueQueuedPrompt(ownerBQueueKey, { attachments: [], text: command })
+      publishSessionState('rt-owner-a', createClientSessionState(sharedStoredId))
+      publishSessionState('rt-owner-b', createClientSessionState(sharedStoredId))
+
+      const ambientRequest = vi.fn(async () => ({}) as never)
+      vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method) => {
+        if (method === 'slash.exec') {
+          return dispatch as never
+        }
+
+        return {} as never
+      })
+
+      let handle: HarnessHandle | null = null
+      await actRender(
+        <Harness
+          activeSessionId={null}
+          getRuntimeIdForStoredSession={() => 'rt-owner-a'}
+          onReady={h => (handle = h)}
+          refreshSessions={async () => undefined}
+          requestGateway={ambientRequest}
+          storedSessionId={null}
+        />
+      )
+
+      await expect(
+        handle!.submitText(command, {
+          composerStorageScope: ownerBQueueKey,
+          fromQueue: true,
+          sessionId: 'rt-owner-b',
+          storedSessionId: sharedStoredId
+        })
+      ).resolves.toBe(true)
+
+      expect(requestGatewayForAgent).toHaveBeenCalledWith(ownerB.connectionId, ownerB.profile, 'slash.exec', {
+        command: command.replace(/^\/+/, ''),
+        session_id: 'rt-owner-b'
+      })
+      expect(requestGatewayForAgent).toHaveBeenCalledWith(
+        ownerB.connectionId,
+        ownerB.profile,
+        'prompt.submit',
+        expect.objectContaining({ queued: true, session_id: 'rt-owner-b', text: expandedText }),
+        1_800_000,
+        undefined
+      )
+      expect(ambientRequest).not.toHaveBeenCalled()
+
+      dropSessionState('rt-owner-a')
+      dropSessionState('rt-owner-b')
+    }
+  )
+
+  it('keeps a queued slash intact when its target becomes busy before kickoff', async () => {
+    const owner = { connectionId: 'source-a', profile: 'worker' }
+    const storedSessionId = 'stored-busy-queued-slash'
+    const runtimeSessionId = 'runtime-busy-queued-slash'
+    const queueKey = encodeComposerStorageScopeKey(owner, storedSessionId)
+    const queued = enqueueQueuedPrompt(queueKey, { attachments: [], text: '/work wait for idle' })!
+
+    publishSessionState(runtimeSessionId, {
+      ...createClientSessionState(storedSessionId),
+      busy: true
+    })
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method) => {
+      if (method === 'slash.exec') {
+        return {
+          display: '/work wait for idle',
+          message: 'expanded body must not replace the command',
+          name: 'work',
+          type: 'skill'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        getRuntimeIdForStoredSession={storedId => (storedId === storedSessionId ? runtimeSessionId : null)}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        storedSessionId={null}
+      />
+    )
+
+    const accepted = await handle!.submitText(queued.text, {
+      composerStorageScope: queueKey,
+      fromQueue: true,
+      sessionId: runtimeSessionId,
+      storedSessionId
+    })
+
+    expect(accepted).toBe(false)
+    expect(requestGatewayForAgent).not.toHaveBeenCalledWith(
+      owner.connectionId,
+      owner.profile,
+      'prompt.submit',
+      expect.anything(),
+      expect.anything(),
+      expect.anything()
+    )
+    expect(getQueuedPrompts(queueKey).map(entry => ({ id: entry.id, text: entry.text }))).toEqual([
+      { id: queued.id, text: queued.text }
+    ])
+
+    dropSessionState(runtimeSessionId)
+  })
+
+  it('keeps a queued slash when its expanded kickoff submit is rejected', async () => {
+    const owner = { connectionId: 'source-a', profile: 'worker' }
+    const storedSessionId = 'stored-queued-slash'
+    const runtimeSessionId = 'runtime-queued-slash'
+    const queueKey = encodeComposerStorageScopeKey(owner, storedSessionId)
+    const queued = enqueueQueuedPrompt(queueKey, { attachments: [], text: '/work keep this command' })!
+
+    publishSessionState(runtimeSessionId, createClientSessionState(storedSessionId))
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method, params) => {
+      if (method === 'slash.exec') {
+        return {
+          display: '/work keep this command',
+          message: 'expanded queued skill body',
+          name: 'work',
+          type: 'skill'
+        } as never
+      }
+
+      if (method === 'prompt.submit') {
+        throw new Error('kickoff rejected')
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        getRuntimeIdForStoredSession={storedId => (storedId === storedSessionId ? runtimeSessionId : null)}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        storedSessionId={null}
+      />
+    )
+
+    const accepted = await handle!.submitText(queued.text, {
+      composerStorageScope: queueKey,
+      fromQueue: true,
+      sessionId: runtimeSessionId,
+      storedSessionId
+    })
+
+    expect(accepted).toBe(false)
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      owner.connectionId,
+      owner.profile,
+      'prompt.submit',
+      expect.objectContaining({
+        queued: true,
+        session_id: runtimeSessionId,
+        text: 'expanded queued skill body'
+      }),
+      1_800_000,
+      undefined
+    )
+    expect(getQueuedPrompts(queueKey).map(entry => entry.id)).toEqual([queued.id])
+
+    dropSessionState(runtimeSessionId)
+  })
+
+  it('resumes and executes a background queued slash on its canonical duplicate owner', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    const sharedStoredId = 'stored-shared'
+    const ownerBQueueKey = encodeComposerStorageScopeKey(ownerB, sharedStoredId)
+
+    setSessions([
+      sessionInfo({ connection_id: ownerA.connectionId, id: sharedStoredId, profile: ownerA.profile }),
+      sessionInfo({ connection_id: ownerB.connectionId, id: sharedStoredId, profile: ownerB.profile })
+    ])
+
+    const ambientRequest = vi.fn(async () => ({}) as never)
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, method) => {
+      if (method === 'session.resume') {
+        return { session_id: 'rt-owner-b' } as never
+      }
+
+      return { type: 'exec', output: 'owner B command executed' } as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId="rt-owner-a"
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={ambientRequest}
+        storedSessionId={null}
+      />
+    )
+
+    await expect(
+      handle!.submitText('/audit-only', {
+        composerStorageScope: ownerBQueueKey,
+        fromQueue: true,
+        sessionId: null,
+        storedSessionId: sharedStoredId
+      })
+    ).resolves.toBe(true)
+
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(1, ownerB.connectionId, ownerB.profile, 'session.resume', {
+      profile: ownerB.profile,
+      session_id: sharedStoredId,
+      source: 'desktop'
+    })
+    expect(requestGatewayForAgent).toHaveBeenNthCalledWith(2, ownerB.connectionId, ownerB.profile, 'slash.exec', {
+      command: 'audit-only',
+      session_id: 'rt-owner-b'
+    })
+    expect(ambientRequest).not.toHaveBeenCalled()
+  })
+
+  it('routes queued resume and submit through the canonical exact owner instead of ambient', async () => {
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    $connection.set({ connectionId: 'source-a', mode: 'remote' } as never)
+    setSessions([
+      sessionInfo({ connection_id: 'source-a', id: 'stored-shared', profile: 'worker' }),
+      sessionInfo({ connection_id: ownerB.connectionId, id: 'stored-shared', profile: ownerB.profile })
+    ])
+
+    const ambientRequest = vi.fn(async () => ({}) as never)
+    vi.mocked(requestGatewayForAgent).mockImplementation(
+      async (_connectionId, _profile, method) =>
+        (method === 'session.resume' ? { session_id: 'rt-owner-b' } : {}) as never
+    )
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={ambientRequest}
+        storedSessionId={null}
+      />
+    )
+
+    const accepted = await handle!.submitText('owner B queued prompt', {
+      composerStorageScope: encodeComposerStorageScopeKey(ownerB, 'stored-shared'),
+      fromQueue: true,
+      sessionId: null,
+      storedSessionId: 'stored-shared'
+    })
+
+    expect(accepted).toBe(true)
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(ownerB.connectionId, ownerB.profile, 'session.resume', {
+      omit_messages: true,
+      profile: ownerB.profile,
+      session_id: 'stored-shared',
+      source: 'desktop'
+    })
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      ownerB.connectionId,
+      ownerB.profile,
+      'prompt.submit',
+      { queued: true, session_id: 'rt-owner-b', text: 'owner B queued prompt' },
+      1_800_000,
+      undefined
+    )
+    expect(ambientRequest).not.toHaveBeenCalled()
+  })
+
+  it('passes the canonical exact owner into the high-level routed resume', async () => {
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    const resumeStoredSession = vi.fn(async () => undefined)
+    vi.mocked(requestGatewayForAgent).mockImplementation(
+      async (_connectionId, _profile, method) =>
+        (method === 'session.resume' ? { session_id: 'rt-owner-b' } : {}) as never
+    )
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        getRoutedStoredSessionId={() => 'stored-shared'}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        resumeStoredSession={resumeStoredSession}
+        storedSessionId={null}
+      />
+    )
+
+    const accepted = await handle!.submitText('resume owner B route', {
+      composerStorageScope: encodeComposerStorageScopeKey(ownerB, 'stored-shared')
+    })
+
+    expect(accepted).toBe(true)
+    expect(resumeStoredSession).toHaveBeenCalledWith('stored-shared', false, ownerB)
+  })
+
+  it('does not share an in-flight submit lock across exact owners with the same stored id', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    let settleA: (() => void) | undefined
+
+    const pendingA = new Promise<void>(resolve => {
+      settleA = resolve
+    })
+
+    const requestGateway = vi.fn(async () => ({}) as never)
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (_connectionId, _profile, _method, params) => {
+      if (params?.session_id === 'rt-owner-a') {
+        await pendingA
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={null}
+      />
+    )
+
+    const sendingA = handle!.submitText('owner A prompt', {
+      composerStorageScope: encodeComposerStorageScopeKey(ownerA, 'stored-shared'),
+      sessionId: 'rt-owner-a',
+      storedSessionId: 'stored-shared'
+    })
+
+    await waitFor(() =>
+      expect(requestGatewayForAgent).toHaveBeenCalledWith(
+        ownerA.connectionId,
+        ownerA.profile,
+        'prompt.submit',
+        { session_id: 'rt-owner-a', text: 'owner A prompt' },
+        1_800_000,
+        undefined
+      )
+    )
+
+    await expect(
+      handle!.submitText('owner B prompt', {
+        composerStorageScope: encodeComposerStorageScopeKey(ownerB, 'stored-shared'),
+        sessionId: 'rt-owner-b',
+        storedSessionId: 'stored-shared'
+      })
+    ).resolves.toBe(true)
+
+    settleA?.()
+    await expect(sendingA).resolves.toBe(true)
   })
 
   it('clears a leftover interrupted flag on a fresh submit (so the new turn streams)', async () => {
@@ -2706,6 +3423,64 @@ describe('usePromptActions file attachment sync', () => {
       refText: '@file:`/Users/alice/Downloads/report.txt`'
     }
   }
+
+  it('routes queued attachment staging through the canonical exact owner', async () => {
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    $connection.set({ connectionId: 'source-a', mode: 'remote' } as never)
+    Object.defineProperty(window, 'hermesDesktop', {
+      configurable: true,
+      value: { readFileDataUrl: vi.fn(async () => 'data:text/plain;base64,aGVsbG8=') }
+    })
+
+    const attachmentResult = {
+      attached: true,
+      path: '/remote/work/.hermes/desktop-attachments/report.txt',
+      ref_text: '@file:.hermes/desktop-attachments/report.txt',
+      uploaded: true
+    }
+
+    const ambientRequest = vi.fn(async (method: string) => (method === 'file.attach' ? attachmentResult : {}) as never)
+    vi.mocked(requestGatewayForAgent).mockImplementation(
+      async (_connectionId, _profile, method) => (method === 'file.attach' ? attachmentResult : {}) as never
+    )
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        getRuntimeIdForStoredSession={() => 'rt-owner-b'}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={ambientRequest}
+        storedSessionId={null}
+      />
+    )
+
+    const ok = await handle!.submitText('convert owner B report', {
+      attachments: [fileAttachment()],
+      composerStorageScope: encodeComposerStorageScopeKey(ownerB, 'stored-shared'),
+      fromQueue: true,
+      sessionId: 'rt-owner-b',
+      storedSessionId: 'stored-shared'
+    })
+
+    expect(ok).toBe(true)
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      ownerB.connectionId,
+      ownerB.profile,
+      'file.attach',
+      expect.objectContaining({ session_id: 'rt-owner-b' })
+    )
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      ownerB.connectionId,
+      ownerB.profile,
+      'prompt.submit',
+      expect.objectContaining({ session_id: 'rt-owner-b' }),
+      1_800_000,
+      undefined
+    )
+    expect(ambientRequest).not.toHaveBeenCalled()
+  })
 
   it('uploads file bytes via file.attach on a remote gateway and submits the rewritten ref', async () => {
     // Remote gateway can't read the client-disk path, so the desktop must upload
@@ -4169,6 +4944,57 @@ describe('usePromptActions submit session-context isolation (#54527)', () => {
 
     expect(ok).toBe(true)
     expect(calls.some(c => c.method === 'prompt.submit')).toBe(true)
+  })
+
+  it('does not false-abort a duplicate tip when the canonical composer owner selects its lineage', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+    const sharedTip = 'shared-tip'
+    const rootA = 'root-a'
+    const rootB = 'root-b'
+
+    setSessions(() => [
+      sessionInfo({
+        connection_id: ownerA.connectionId,
+        id: sharedTip,
+        _lineage_root_id: rootA,
+        profile: ownerA.profile
+      }),
+      sessionInfo({
+        connection_id: ownerB.connectionId,
+        id: sharedTip,
+        _lineage_root_id: rootB,
+        profile: ownerB.profile
+      })
+    ])
+
+    const requestGateway = vi.fn(async () => ({}) as never)
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({} as never)
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={sharedTip}
+      />
+    )
+
+    const ok = await handle!.submitText('owner B prompt', {
+      composerScope: rootB,
+      composerStorageScope: encodeComposerStorageScopeKey(ownerB, rootB)
+    })
+
+    expect(ok).toBe(true)
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      ownerB.connectionId,
+      ownerB.profile,
+      'prompt.submit',
+      expect.anything(),
+      expect.anything(),
+      undefined
+    )
   })
 
   it('aborts submit when the composer scope disagrees with the resolved target (#59305)', async () => {

@@ -36,27 +36,33 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { createComposerAttachmentScope, draftTitleFor } from '@/store/composer'
+import { encodeComposerStorageScopeKey } from '@/store/composer-storage-scope'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $projectTree } from '@/store/projects'
 import { sessionAwaitingInput } from '@/store/prompts'
 import {
+  $connection,
   $gatewayState,
+  $primarySessionOwnerIntent,
   $selectedStoredSessionId,
   $sessions,
   sessionMatchesStoredId,
   sessionPinId
 } from '@/store/session'
-import { requestForSessionProfile } from '@/store/session-request-router'
+import { requestForSessionProfile, type SessionOwnerRoute } from '@/store/session-request-router'
 import {
   $sessionStates,
   $sessionTileDelegateRevision,
   $sessionTiles,
   closeSessionTile,
   patchSessionTile,
+  patchSessionTileForOwnerGeneration,
   type SessionTile,
   sessionTileDelegate,
-  sessionTileOwnerRoute
+  sessionTileIdentity,
+  sessionTileOwnerRoute,
+  sessionTilePaneId
 } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -66,6 +72,7 @@ import { useComposerActions } from './hooks/use-composer-actions'
 import { paneMirror } from './pane-mirror'
 import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
+import { sessionRowForOwner } from './session-row-owner'
 import { SessionStatusDot } from './session-status-dot'
 import { useSessionTileActions } from './session-tile-actions'
 import { type SessionView, SessionViewProvider } from './session-view'
@@ -75,6 +82,12 @@ import { lastVisibleMessageIsUser } from './thread-loading'
 import { ChatView } from '.'
 
 const NO_MESSAGES: ChatMessage[] = []
+
+/** Focus-bus/composer target for a tile. The historical ownerless shape stays
+ * stable, while exact-owner twins get the same qualified identity as panes. */
+export function sessionTileComposerTarget(storedSessionId: string, ownerRoute?: SessionOwnerRoute): `tile:${string}` {
+  return `tile:${sessionTileIdentity(storedSessionId, ownerRoute)}`
+}
 
 export function sessionTileResumeFailure(
   message: string,
@@ -96,12 +109,32 @@ export function sessionTileResumeFailure(
   return 'Session unavailable — you can retry resuming it.'
 }
 
+export function commitSessionTileResume(
+  storedSessionId: string,
+  ownerGeneration: number,
+  runtimeId: string,
+  ownerRoute?: SessionOwnerRoute
+): boolean {
+  return patchSessionTileForOwnerGeneration(
+    storedSessionId,
+    ownerGeneration,
+    {
+      error: undefined,
+      runtimeId
+    },
+    ownerRoute
+  )
+}
+
 /** The tile's SessionView: the same atom shape the primary chat renders
  *  from, computed from this session's slice of `$sessionStates`. */
-function buildTileView(storedSessionId: string): SessionView {
+function buildTileView(storedSessionId: string, ownerRoute?: SessionOwnerRoute): SessionView {
+  const identity = sessionTileIdentity(storedSessionId, ownerRoute)
+
   const $runtimeId = computed(
     $sessionTiles,
-    tiles => tiles.find(t => t.storedSessionId === storedSessionId)?.runtimeId ?? null
+    tiles =>
+      tiles.find(tile => sessionTileIdentity(tile.storedSessionId, tile.ownerRoute) === identity)?.runtimeId ?? null
   )
 
   const $state = computed([$runtimeId, $sessionStates], (runtimeId, states) =>
@@ -112,6 +145,7 @@ function buildTileView(storedSessionId: string): SessionView {
 
   return {
     kind: 'tile',
+    ownerRoute,
     $awaitingResponse: computed($state, state => Boolean(state?.awaitingResponse)),
     $busy: computed($state, state => Boolean(state?.busy)),
     $cwd: computed($state, state => state?.cwd ?? ''),
@@ -133,31 +167,32 @@ function buildTileView(storedSessionId: string): SessionView {
 // tiles have no pin/delete affordance, and transcription needs no per-tile state.
 const noop = () => undefined
 
-const tileTranscribeAudio = async (audio: Blob) => {
+const tileTranscribeAudio = async (audio: Blob, ownerRoute?: SessionOwnerRoute) => {
   // Client-direct first (profile's own STT provider, no gateway audio hop);
   // relay when the provider is not client-callable. Same ladder as the main
   // composer's transcribeVoiceAudio.
-  const direct = await transcribeAudioClientDirect(audio)
+  const direct = await transcribeAudioClientDirect(audio, ownerRoute)
 
   if (direct !== null) {
     return direct
   }
 
-  return (await transcribeAudio(await blobToDataUrl(audio), audio.type)).transcript
+  return (await transcribeAudio(await blobToDataUrl(audio), audio.type, ownerRoute)).transcript
 }
 
 function TileChat({
+  ownerRoute,
   runtimeId,
   storedSessionId,
   view
 }: {
+  ownerRoute?: SessionOwnerRoute
   runtimeId: string
   storedSessionId: string
   view: SessionView
 }) {
   const { gateway, requestGateway } = useGatewayRequest()
   const queryClient = useQueryClient()
-  const ownerRoute = sessionTileOwnerRoute(storedSessionId)
 
   const requestTileGateway = useCallback(
     <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> =>
@@ -178,20 +213,27 @@ function TileChat({
       $awaitingInput: sessionAwaitingInput(runtimeId),
       $messages: view.$messages,
       attachments,
-      target: `tile:${storedSessionId}`
+      target: sessionTileComposerTarget(storedSessionId, ownerRoute)
     }),
-    [attachments, runtimeId, storedSessionId, view.$messages]
+    [attachments, ownerRoute, runtimeId, storedSessionId, view.$messages]
   )
 
   // Tile actions must keep the persisted owner route. The ambient gateway hook
   // follows foreground focus and can point at another backend during restore or
   // reconnect, which turns a recoverable stale runtime into "session not found".
-  const actions = useSessionTileActions({ requestGateway: requestTileGateway, runtimeId, scope, storedSessionId })
+  const actions = useSessionTileActions({
+    ownerRoute,
+    requestGateway: requestTileGateway,
+    runtimeId,
+    scope,
+    storedSessionId
+  })
 
   // The same attach/pick/paste/drop pipeline the primary composer uses,
   // pointed at this tile's chips + session.
   const composer = useComposerActions({
     activeSessionId: runtimeId,
+    composerScopeKey: `${ownerRoute?.connectionId ?? ''}\0${ownerRoute?.profile ?? activeGatewayProfile}\0${storedSessionId}`,
     currentCwd: cwd,
     requestGateway: requestTileGateway,
     scope: {
@@ -224,7 +266,12 @@ function TileChat({
   const onPickFolders = useCallback(() => void pickContextPaths('folder'), [pickContextPaths])
   const onPickImages = useCallback(() => void pickImages(), [pickImages])
   const onRemoveAttachment = useCallback((id: string) => void removeAttachment(id), [removeAttachment])
-  const onRetryResume = useCallback(() => patchSessionTile(storedSessionId, { error: undefined }), [storedSessionId])
+  const onTranscribeAudio = useCallback((audio: Blob) => tileTranscribeAudio(audio, ownerRoute), [ownerRoute])
+
+  const onRetryResume = useCallback(
+    () => patchSessionTile(storedSessionId, { error: undefined }, ownerRoute),
+    [ownerRoute, storedSessionId]
+  )
 
   // Per-tile model menu — rendered under this tile's SessionView so the pill
   // + switch target THIS runtime, not the primary (which may be mid-turn).
@@ -267,22 +314,34 @@ function TileChat({
           onSubmit={actions.submitText}
           onThreadMessagesChange={actions.handleThreadMessagesChange}
           onToggleSelectedPin={noop}
-          onTranscribeAudio={tileTranscribeAudio}
+          onTranscribeAudio={onTranscribeAudio}
+          sessionOwnerRoute={ownerRoute}
         />
       </ComposerScopeProvider>
     </SessionViewProvider>
   )
 }
 
-export function SessionTilePane({ storedSessionId }: { storedSessionId: string }) {
+export function SessionTilePane({
+  ownerRoute,
+  storedSessionId
+}: {
+  ownerRoute?: SessionOwnerRoute
+  storedSessionId: string
+}) {
   const tiles = useStore($sessionTiles)
-  const tile = tiles.find(t => t.storedSessionId === storedSessionId)
-  const ownerRoute = tile?.ownerRoute
+  const identity = sessionTileIdentity(storedSessionId, ownerRoute)
+
+  const tile = tiles.find(
+    candidate => sessionTileIdentity(candidate.storedSessionId, candidate.ownerRoute) === identity
+  )
+
   const runtimeId = tile?.runtimeId ?? null
   const gatewayOpen = useStore($gatewayState) === 'open'
   const delegateRevision = useStore($sessionTileDelegateRevision)
-  const resumingRef = useRef(false)
-  const view = useMemo(() => buildTileView(storedSessionId), [storedSessionId])
+  const ownerGeneration = tile?.ownerGeneration ?? 0
+  const resumingOwnerGenerationRef = useRef<number | null>(null)
+  const view = useMemo(() => buildTileView(storedSessionId, ownerRoute), [ownerRoute, storedSessionId])
 
   const storedSessionStillExists = useCallback(
     () => $sessions.get().some(s => sessionMatchesStoredId(s, storedSessionId)),
@@ -342,7 +401,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   // latched every restored tile into the error card.
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
-    if (!gatewayOpen || runtimeId || tile?.error || resumingRef.current) {
+    if (!gatewayOpen || runtimeId || tile?.error || resumingOwnerGenerationRef.current === ownerGeneration) {
       return
     }
 
@@ -352,16 +411,16 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
       return
     }
 
-    resumingRef.current = true
+    resumingOwnerGenerationRef.current = ownerGeneration
 
     delegate
-      .resumeTile(storedSessionId)
-      .then(id => patchSessionTile(storedSessionId, { error: undefined, runtimeId: id }))
+      .resumeTile(storedSessionId, ownerGeneration, ownerRoute)
+      .then(id => commitSessionTileResume(storedSessionId, ownerGeneration, id, ownerRoute))
       .catch(async (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err)
 
         if (!/session not found|\b404\b/i.test(message)) {
-          patchSessionTile(storedSessionId, { error: message })
+          patchSessionTileForOwnerGeneration(storedSessionId, ownerGeneration, { error: message }, ownerRoute)
 
           return
         }
@@ -372,17 +431,27 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
         // retried by the user, but must never be deleted on an inconclusive
         // reconnect-time lookup.
         const durableSession = await resolveStoredSession(storedSessionId, ownerRoute).catch(() => undefined)
-        const current = $sessionTiles.get().find(candidate => candidate.storedSessionId === storedSessionId)
+
+        const current = $sessionTiles
+          .get()
+          .find(
+            candidate =>
+              sessionTileIdentity(candidate.storedSessionId, candidate.ownerRoute) === identity &&
+              (candidate.ownerGeneration ?? 0) === ownerGeneration
+          )
+
         const error = sessionTileResumeFailure(message, Boolean(durableSession), Boolean(current && !current.runtimeId))
 
         if (error) {
-          patchSessionTile(storedSessionId, { error })
+          patchSessionTileForOwnerGeneration(storedSessionId, ownerGeneration, { error }, ownerRoute)
         }
       })
       .finally(() => {
-        resumingRef.current = false
+        if (resumingOwnerGenerationRef.current === ownerGeneration) {
+          resumingOwnerGenerationRef.current = null
+        }
       })
-  }, [delegateRevision, gatewayOpen, ownerRoute, runtimeId, storedSessionId, tile?.error])
+  }, [delegateRevision, gatewayOpen, ownerGeneration, ownerRoute, runtimeId, storedSessionId, tile?.error])
 
   // The gateway (re)opening invalidates any latched error — it likely came
   // from a not-yet-open gateway or the previous connection. Clearing it
@@ -390,7 +459,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   // mirroring the primary path's became-open resync.
   useEffect(() => {
     if (gatewayOpen && tile?.error) {
-      patchSessionTile(storedSessionId, { error: undefined })
+      patchSessionTile(storedSessionId, { error: undefined }, ownerRoute)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gatewayOpen, storedSessionId])
@@ -401,7 +470,11 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
         <div className="max-w-[24rem] space-y-2 text-center font-mono text-[11px]">
           <div className="text-(--ui-danger,#f87171)">Couldn't open this session</div>
           <div className="break-words text-(--ui-text-quaternary)">{tile.error}</div>
-          <Button onClick={() => patchSessionTile(storedSessionId, { error: undefined })} size="sm" variant="outline">
+          <Button
+            onClick={() => patchSessionTile(storedSessionId, { error: undefined }, ownerRoute)}
+            size="sm"
+            variant="outline"
+          >
             Retry
           </Button>
         </div>
@@ -419,7 +492,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
     )
   }
 
-  return <TileChat runtimeId={runtimeId} storedSessionId={storedSessionId} view={view} />
+  return <TileChat ownerRoute={ownerRoute} runtimeId={runtimeId} storedSessionId={storedSessionId} view={view} />
 }
 
 // ---------------------------------------------------------------------------
@@ -431,16 +504,18 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
  *  the paginated recents page, so it has no `$sessions` row at all until new
  *  activity lands it there — resolving through the tree keeps its tab titled
  *  and tinted instead of a grey "Session" placeholder. */
-export function tileStoredRow(storedSessionId: string): SessionInfo | undefined {
-  const match = (s: SessionInfo) => sessionMatchesStoredId(s, storedSessionId)
-
-  return (
-    $sessions.get().find(match) ??
-    $projectTree
+export function tileStoredRow(
+  storedSessionId: string,
+  ownerRoute: SessionOwnerRoute | undefined = sessionTileOwnerRoute(storedSessionId)
+): SessionInfo | undefined {
+  const candidates = [
+    ...$sessions.get(),
+    ...$projectTree
       .get()
       .flatMap(p => [...p.repos.flatMap(r => r.groups.flatMap(g => g.sessions)), ...(p.previewSessions ?? [])])
-      .find(match)
-  )
+  ]
+
+  return sessionRowForOwner(candidates, storedSessionId, ownerRoute)
 }
 
 /** The tab's REGISTERED name. Deliberately the bare placeholder for a draft
@@ -448,21 +523,69 @@ export function tileStoredRow(storedSessionId: string): SessionInfo | undefined 
  *  per keystroke would re-render the strip, and holding the draft's text here
  *  would let the registered name already match the row that lands on send —
  *  skipping the re-register that hands the tab back to this string. */
-function tileTitle(storedSessionId: string): string {
-  const stored = tileStoredRow(storedSessionId)
-  const explicit = $sessionTiles.get().find(tile => tile.storedSessionId === storedSessionId)?.workspaceTabTitle
+function tileTitle(storedSessionId: string, ownerRoute?: SessionOwnerRoute): string {
+  const identity = sessionTileIdentity(storedSessionId, ownerRoute)
+
+  const tile = $sessionTiles
+    .get()
+    .find(candidate => sessionTileIdentity(candidate.storedSessionId, candidate.ownerRoute) === identity)
+
+  const stored = tileStoredRow(storedSessionId, tile?.ownerRoute)
+  const explicit = tile?.workspaceTabTitle
 
   return stored ? sessionTitle(stored) : explicit || NEW_SESSION_TITLE
 }
 
+/** The exact draft key ChatView gives this tile's composer. Owner route wins;
+ * only legacy tiles without one use the ambient route. */
+export function sessionTileDraftScope(
+  storedSessionId: string,
+  ownerRoute: SessionOwnerRoute | undefined = sessionTileOwnerRoute(storedSessionId)
+): string {
+  const connection = $connection.get()
+
+  const owner = ownerRoute ?? {
+    connectionId: connection?.connectionId || (connection?.mode === 'local' ? 'local' : ''),
+    profile: $activeGatewayProfile.get()
+  }
+
+  return encodeComposerStorageScopeKey(owner, storedSessionId)
+}
+
 /** The `@session` link payload for a tile tab drag — id + owning profile + title.
  *  Resolved at drag time, so an unsent tab drags under its draft name. */
-function tileDragPayload(storedSessionId: string): SessionDragPayload {
-  const stored = tileStoredRow(storedSessionId)
-  const explicit = $sessionTiles.get().find(tile => tile.storedSessionId === storedSessionId)?.workspaceTabTitle
-  const title = stored ? sessionTitle(stored) : explicit || draftTitleFor(storedSessionId) || NEW_SESSION_TITLE
+export function tileDragPayload(storedSessionId: string, ownerRoute?: SessionOwnerRoute): SessionDragPayload {
+  const identity = sessionTileIdentity(storedSessionId, ownerRoute)
+  const tiles = $sessionTiles.get()
 
-  return { id: storedSessionId, profile: stored?.profile ?? '', title }
+  const exact = tiles.find(
+    candidate => sessionTileIdentity(candidate.storedSessionId, candidate.ownerRoute) === identity
+  )
+
+  const rawMatches = ownerRoute ? [] : tiles.filter(candidate => candidate.storedSessionId === storedSessionId)
+  const tile = exact ?? (rawMatches.length === 1 ? rawMatches[0] : undefined)
+  const stored = tileStoredRow(storedSessionId, tile?.ownerRoute)
+  const explicit = tile?.workspaceTabTitle
+
+  const title = stored
+    ? sessionTitle(stored)
+    : explicit || draftTitleFor(sessionTileDraftScope(storedSessionId, tile?.ownerRoute)) || NEW_SESSION_TITLE
+
+  return {
+    id: storedSessionId,
+    profile: stored?.profile ?? tile?.ownerRoute?.targetProfile ?? tile?.ownerRoute?.profile ?? '',
+    title,
+    ...(tile
+      ? {
+          workspaceScope: {
+            ownerRoute: tile.ownerRoute,
+            workspaceMode: tile.workspaceMode ?? 'sessions',
+            workspaceOwnerKey: tile.workspaceOwnerKey,
+            workspaceTabTitle: tile.workspaceTabTitle
+          }
+        }
+      : {})
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -470,26 +593,32 @@ function tileDragPayload(storedSessionId: string): SessionDragPayload {
 // input) doesn't close silently.
 // ---------------------------------------------------------------------------
 
-/** Stored id awaiting close confirmation (null = no dialog). */
+/** Owner-qualified tile identity awaiting close confirmation (null = no dialog). */
 const $confirmCloseTile = atom<null | string>(null)
 
 /** The tile closer, gated: a quiet session closes immediately; a busy or
  *  input-blocked one asks first. One state read — the tile's runtime slice. */
-export function requestCloseSessionTile(storedSessionId: string): void {
-  const runtimeId = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)?.runtimeId
+export function requestCloseSessionTile(storedSessionId: string, ownerRoute?: SessionOwnerRoute): void {
+  const identity = sessionTileIdentity(storedSessionId, ownerRoute)
+  const tile = tileForMirrorIdentity(identity)
+  const runtimeId = tile?.runtimeId
   const state = runtimeId ? $sessionStates.get()[runtimeId] : undefined
 
+  if (!tile) {
+    return
+  }
+
   if (state?.busy || state?.awaitingResponse || state?.needsInput) {
-    $confirmCloseTile.set(storedSessionId)
+    $confirmCloseTile.set(identity)
   } else {
-    closeSessionTile(storedSessionId)
+    closeSessionTile(tile.storedSessionId, tile.ownerRoute)
   }
 }
 
 /** Mounted once at the shell root: the "Close running tab?" confirmation. */
 export function SessionTileCloseConfirm() {
   const { t } = useI18n()
-  const storedSessionId = useStore($confirmCloseTile)
+  const tileIdentity = useStore($confirmCloseTile)
 
   return (
     <ConfirmDialog
@@ -498,11 +627,13 @@ export function SessionTileCloseConfirm() {
       destructive
       onClose={() => $confirmCloseTile.set(null)}
       onConfirm={() => {
-        if (storedSessionId) {
-          closeSessionTile(storedSessionId)
+        const tile = tileIdentity ? tileForMirrorIdentity(tileIdentity) : undefined
+
+        if (tile) {
+          closeSessionTile(tile.storedSessionId, tile.ownerRoute)
         }
       }}
-      open={storedSessionId !== null}
+      open={tileIdentity !== null}
       title={t.zones.closeRunningTitle}
     />
   )
@@ -523,7 +654,7 @@ export function stackSessionTilesIntoMain(): void {
     const mainGroup = tree ? findGroupOfPane(tree, 'workspace')?.id : null
 
     if (mainGroup) {
-      moveTreePane(`session-tile:${tile.storedSessionId}`, { groupId: mainGroup, pos: 'center' })
+      moveTreePane(sessionTilePaneId(tile.storedSessionId, tile.ownerRoute), { groupId: mainGroup, pos: 'center' })
     }
   }
 }
@@ -534,7 +665,10 @@ export function stackSessionTilesIntoMain(): void {
  *  updates in other sessions) — for a context menu that's almost never open.
  *  Same class as the TreeGroup fix (#72245): derive narrowly, bail out unless
  *  the derived values change. */
-function useTileMenuRow(storedSessionId: string): { pinId: string; profile?: string; title: string } {
+function useTileMenuRow(
+  storedSessionId: string,
+  ownerRoute?: SessionOwnerRoute
+): { pinId: string; profile?: string; title: string } {
   const cache = useRef<{ key: string; value: { pinId: string; profile?: string; title: string } } | null>(null)
 
   const subscribe = useCallback((onChange: () => void) => {
@@ -548,9 +682,9 @@ function useTileMenuRow(storedSessionId: string): { pinId: string; profile?: str
   }, [])
 
   return useSyncExternalStore(subscribe, () => {
-    const stored = tileStoredRow(storedSessionId)
+    const stored = tileStoredRow(storedSessionId, ownerRoute)
     const pinId = stored ? sessionPinId(stored) : storedSessionId
-    const title = tileTitle(storedSessionId)
+    const title = tileTitle(storedSessionId, ownerRoute)
     const profile = stored?.profile
     const key = `${pinId}\u0000${title}\u0000${profile ?? ''}`
 
@@ -562,6 +696,20 @@ function useTileMenuRow(storedSessionId: string): { pinId: string; profile?: str
   })
 }
 
+/** Capture the exact owner represented by a tab before dispatching Delete.
+ * Tile tabs carry their persisted route; the workspace tab carries the
+ * primary selection intent. A bare stored id is insufficient when two
+ * connections expose the same profile/id. */
+export function sessionTabDeleteOwnerRoute(storedSessionId: string, tabPaneId: string): SessionOwnerRoute | undefined {
+  if (tabPaneId !== 'workspace') {
+    return sessionTileOwnerRoute(storedSessionId)
+  }
+
+  const intent = $primarySessionOwnerIntent.get()
+
+  return intent?.storedSessionId === storedSessionId ? intent.ownerRoute : undefined
+}
+
 /** A session TAB's context menu: the full session verb set (pin, copy id, new
  *  window, branch, rename, archive, delete) — the SAME menu a sidebar row
  *  gets, targeted through the tile delegate (whose verbs are generic over
@@ -571,6 +719,7 @@ export function SessionTabMenu({
   children,
   onClose,
   onHideTabBar,
+  ownerRoute,
   storedSessionId,
   tabPaneId
 }: {
@@ -579,23 +728,56 @@ export function SessionTabMenu({
   onClose?: () => void
   /** Hide the zone's tab bar (main tab only — the sticky bar's off switch). */
   onHideTabBar?: () => void
+  ownerRoute?: SessionOwnerRoute
   storedSessionId: string
   /** Layout-tree pane id — powers the Close-others/right/all verbs. */
   tabPaneId: string
 }) {
-  const { pinId, profile, title } = useTileMenuRow(storedSessionId)
+  const { pinId, profile, title } = useTileMenuRow(storedSessionId, ownerRoute)
   const pinnedSessionIds = useStore($pinnedSessionIds)
   const pinned = pinnedSessionIds.includes(pinId)
+  const actionOwnerRoute = ownerRoute ?? sessionTabDeleteOwnerRoute(storedSessionId, tabPaneId)
+
+  const archive = () => {
+    const delegate = sessionTileDelegate()
+
+    if (actionOwnerRoute) {
+      void delegate?.archiveSession(storedSessionId, actionOwnerRoute)
+    } else {
+      void delegate?.archiveSession(storedSessionId)
+    }
+  }
+
+  const branch = () => {
+    const delegate = sessionTileDelegate()
+
+    if (actionOwnerRoute) {
+      void delegate?.branchSession(storedSessionId, actionOwnerRoute)
+    } else {
+      void delegate?.branchSession(storedSessionId)
+    }
+  }
+
+  const remove = () => {
+    const delegate = sessionTileDelegate()
+
+    if (actionOwnerRoute) {
+      void delegate?.deleteSession(storedSessionId, actionOwnerRoute)
+    } else {
+      void delegate?.deleteSession(storedSessionId)
+    }
+  }
 
   return (
     <span className="contents" onContextMenu={event => event.stopPropagation()}>
       <SessionContextMenu
-        onArchive={() => void sessionTileDelegate()?.archiveSession(storedSessionId)}
-        onBranch={() => void sessionTileDelegate()?.branchSession(storedSessionId)}
+        onArchive={archive}
+        onBranch={branch}
         onClose={onClose}
-        onDelete={() => void sessionTileDelegate()?.deleteSession(storedSessionId)}
+        onDelete={remove}
         onHideTabBar={onHideTabBar}
         onPin={() => (pinned ? unpinSession(pinId) : pinSession(pinId))}
+        ownerRoute={actionOwnerRoute}
         pinned={pinned}
         profile={profile}
         sessionId={storedSessionId}
@@ -644,6 +826,9 @@ export function WorkspaceTabMenu({ children }: { children: React.ReactElement })
 
 /** Keep pane contributions mirroring `$sessionTiles` (+ titles from
  *  `$sessions`). Tiles dock against main on the chosen edge, flex width. */
+const tileForMirrorIdentity = (identity: string): SessionTile | undefined =>
+  $sessionTiles.get().find(tile => sessionTileIdentity(tile.storedSessionId, tile.ownerRoute) === identity)
+
 export const watchSessionTiles = paneMirror<SessionTile>({
   source: $sessionTiles,
   workspaceMode: tile => tile.workspaceMode ?? 'sessions',
@@ -652,43 +837,77 @@ export const watchSessionTiles = paneMirror<SessionTile>({
   // its title through the tree, which loads after the tiles register. (The tab's
   // status dot subscribes to color/state itself, so it needs no `also` entry.)
   also: [$sessions, $projectTree],
-  key: t => t.storedSessionId,
+  key: tile => sessionTileIdentity(tile.storedSessionId, tile.ownerRoute),
   prefix: 'session-tile',
   dir: t => t.dir,
   anchor: t => t.anchor,
   before: t => t.before,
   minWidth: '20rem',
-  title: tileTitle,
+  title: identity => {
+    const tile = tileForMirrorIdentity(identity)
+
+    return tile ? tileTitle(tile.storedSessionId, tile.ownerRoute) : NEW_SESSION_TITLE
+  },
   // The tab's status dot — the SAME primitive the sidebar row renders, keyed by
-  // the stored id, so a session's status/color can never disagree between the
-  // two surfaces. Self-subscribing (live state + resolved color), so the strip
-  // needn't re-sync when it changes.
-  tabLead: storedSessionId => (
-    <SessionStatusDot session={tileStoredRow(storedSessionId)} storedSessionId={storedSessionId} />
-  ),
+  // the exact tile owner so duplicate ids never share status chrome.
+  tabLead: identity => {
+    const tile = tileForMirrorIdentity(identity)
+
+    return tile ? (
+      <SessionStatusDot
+        session={tileStoredRow(tile.storedSessionId, tile.ownerRoute)}
+        storedSessionId={tile.storedSessionId}
+      />
+    ) : null
+  },
   // Until the first turn lists a row there is no title to register, so the tab
   // takes its name from the composer instead — live, without re-registering.
-  tabTitle: storedSessionId =>
-    tileStoredRow(storedSessionId) ||
-    $sessionTiles.get().some(tile => tile.storedSessionId === storedSessionId && tile.workspaceTabTitle) ? null : (
-      <SessionDraftTitle scope={storedSessionId} />
-    ),
-  render: storedSessionId => <SessionTilePane storedSessionId={storedSessionId} />,
-  tabWrap: (storedSessionId, tab) => (
-    <SessionTabMenu
-      onClose={() => requestCloseSessionTile(storedSessionId)}
-      storedSessionId={storedSessionId}
-      tabPaneId={`session-tile:${storedSessionId}`}
-    >
-      {tab}
-    </SessionTabMenu>
-  ),
+  tabTitle: identity => {
+    const tile = tileForMirrorIdentity(identity)
+
+    return !tile || tileStoredRow(tile.storedSessionId, tile.ownerRoute) || tile.workspaceTabTitle ? null : (
+      <SessionDraftTitle scope={sessionTileDraftScope(tile.storedSessionId, tile.ownerRoute)} />
+    )
+  },
+  render: identity => {
+    const tile = tileForMirrorIdentity(identity)
+
+    return tile ? <SessionTilePane ownerRoute={tile.ownerRoute} storedSessionId={tile.storedSessionId} /> : null
+  },
+  tabWrap: (identity, tab) => {
+    const tile = tileForMirrorIdentity(identity)
+
+    return tile ? (
+      <SessionTabMenu
+        onClose={() => requestCloseSessionTile(tile.storedSessionId, tile.ownerRoute)}
+        ownerRoute={tile.ownerRoute}
+        storedSessionId={tile.storedSessionId}
+        tabPaneId={sessionTilePaneId(tile.storedSessionId, tile.ownerRoute)}
+      >
+        {tab}
+      </SessionTabMenu>
+    ) : (
+      tab
+    )
+  },
   // A tile's tab drags like a sidebar row — stack / split / drop-to-link — with
   // its tap (activate) preserved. Always takes the drag.
-  tabDrag: (storedSessionId, event, onTap) => {
-    startSessionDrag(tileDragPayload(storedSessionId), event, { onTap })
+  tabDrag: (identity, event, onTap) => {
+    const tile = tileForMirrorIdentity(identity)
+
+    if (!tile) {
+      return false
+    }
+
+    startSessionDrag(tileDragPayload(tile.storedSessionId, tile.ownerRoute), event, { onTap })
 
     return true
   },
-  close: requestCloseSessionTile
+  close: identity => {
+    const tile = tileForMirrorIdentity(identity)
+
+    if (tile) {
+      requestCloseSessionTile(tile.storedSessionId, tile.ownerRoute)
+    }
+  }
 })

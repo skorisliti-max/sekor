@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
 import { startThinkingSound, stopThinkingSound } from '@/lib/thinking-sound'
 import { monitorSpeechDuringPlayback } from '@/lib/voice-barge-in'
+import type { VoiceOwnerRoute } from '@/lib/voice-client-direct'
 import {
   markVoicePlaybackInterrupted,
   playSpeechText,
@@ -34,6 +35,8 @@ interface VoiceConversationOptions {
   onStopWord?: () => void
   onSubmit: (text: string) => Promise<void> | void
   onTranscribeAudio?: (audio: Blob) => Promise<string>
+  /** Exact owner for tile playback; omitted keeps the ambient legacy path. */
+  ownerRoute?: VoiceOwnerRoute
   pendingResponse: () => PendingVoiceResponse | null
   consumePendingResponse: () => void
   /** Awaited right before the mic is opened. Used to let the wake-word listener
@@ -53,6 +56,7 @@ export function useVoiceConversation({
   onStopWord,
   onSubmit,
   onTranscribeAudio,
+  ownerRoute,
   pendingResponse,
   consumePendingResponse,
   beforeMicOpen
@@ -60,6 +64,7 @@ export function useVoiceConversation({
   const { t } = useI18n()
   const voiceCopy = t.notifications.voice
   const { handle, level } = useMicRecorder(voiceCopy)
+  const handleRef = useRef(handle)
   const [status, setStatus] = useState<ConversationStatus>('idle')
   const [muted, setMuted] = useState(false)
   const turnTimeoutRef = useRef<number | null>(null)
@@ -69,6 +74,8 @@ export function useVoiceConversation({
   const responseIdRef = useRef<string | null>(null)
   const spokenSourceLengthRef = useRef(0)
   const speechSessionRef = useRef<null | SpeechStreamSession>(null)
+  const speechSetupKeyRef = useRef<string | null>(null)
+  const speechSetupAttemptRef = useRef(0)
   const stopBargeMonitorRef = useRef<(() => void) | null>(null)
   const bargeCapturePendingRef = useRef(false)
   const bargedRef = useRef(false)
@@ -80,6 +87,12 @@ export function useVoiceConversation({
   const wasEnabledRef = useRef(enabled)
   const onStopWordRef = useRef(onStopWord)
   const onInterruptRef = useRef(onInterrupt)
+  const conversationEpochRef = useRef(0)
+  const captureEpochRef = useRef(0)
+
+  useLayoutEffect(() => {
+    handleRef.current = handle
+  }, [handle])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -125,15 +138,34 @@ export function useVoiceConversation({
     }
   }
 
-  const dropSpeechSession = () => {
+  const stopBargeCapture = useCallback(() => {
     stopBargeMonitorRef.current?.()
     stopBargeMonitorRef.current = null
     bargeCapturePendingRef.current = false
     bargedRef.current = false
+  }, [])
+
+  const dropSpeechSession = useCallback(() => {
+    speechSetupAttemptRef.current += 1
+    stopBargeCapture()
     speechSessionRef.current = null
+    speechSetupKeyRef.current = null
     responseIdRef.current = null
     spokenSourceLengthRef.current = 0
-  }
+  }, [stopBargeCapture])
+
+  useEffect(
+    () => () => {
+      conversationEpochRef.current += 1
+      captureEpochRef.current += 1
+      pendingStartRef.current = false
+      clearTurnTimeout()
+      stopVoicePlayback()
+      handleRef.current.cancel()
+      dropSpeechSession()
+    },
+    [dropSpeechSession]
+  )
 
   const handleTurn = useCallback(
     async (forceTranscribe = false) => {
@@ -142,11 +174,21 @@ export function useVoiceConversation({
       }
 
       turnClosingRef.current = true
+      const conversationEpoch = conversationEpochRef.current
+      const captureEpoch = captureEpochRef.current
+
+      const isCurrent = () =>
+        conversationEpochRef.current === conversationEpoch && captureEpochRef.current === captureEpoch
+
       clearTurnTimeout()
       setStatus('transcribing')
 
       try {
         const result = await handle.stop()
+
+        if (!isCurrent()) {
+          return
+        }
 
         if (!result || (!result.heardSpeech && !forceTranscribe) || !onTranscribeAudio) {
           if (enabledRef.current && !mutedRef.current && !busyRef.current && statusRef.current !== 'speaking') {
@@ -160,6 +202,10 @@ export function useVoiceConversation({
 
         try {
           const transcript = (await onTranscribeAudio(result.audio)).trim()
+
+          if (!isCurrent()) {
+            return
+          }
 
           if (!transcript) {
             if (enabledRef.current) {
@@ -186,8 +232,17 @@ export function useVoiceConversation({
           awaitingSpokenResponseRef.current = true
           dropSpeechSession()
           await onSubmit(transcript)
+
+          if (!isCurrent()) {
+            return
+          }
+
           setStatus('thinking')
         } catch (error) {
+          if (!isCurrent()) {
+            return
+          }
+
           notifyError(error, voiceCopy.transcriptionFailed)
 
           if (enabledRef.current && !mutedRef.current && !busyRef.current) {
@@ -197,13 +252,21 @@ export function useVoiceConversation({
           setStatus('idle')
         }
       } finally {
-        turnClosingRef.current = false
+        if (isCurrent()) {
+          turnClosingRef.current = false
+        }
       }
     },
-    [handle, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [dropSpeechSession, handle, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   const startListening = useCallback(async () => {
+    const conversationEpoch = conversationEpochRef.current
+    const captureEpoch = captureEpochRef.current
+
+    const isCurrent = () =>
+      conversationEpochRef.current === conversationEpoch && captureEpochRef.current === captureEpoch
+
     pendingStartRef.current = false
 
     if (!enabledRef.current || mutedRef.current || busyRef.current) {
@@ -228,7 +291,13 @@ export function useVoiceConversation({
     }
 
     // enabled/muted/busy or an interleaved turn may have changed while we waited.
-    if (!enabledRef.current || mutedRef.current || busyRef.current || statusRef.current !== 'idle') {
+    if (
+      !isCurrent() ||
+      !enabledRef.current ||
+      mutedRef.current ||
+      busyRef.current ||
+      statusRef.current !== 'idle'
+    ) {
       return
     }
 
@@ -245,6 +314,13 @@ export function useVoiceConversation({
         },
         onSilence: () => void handleTurn()
       })
+
+      if (!isCurrent()) {
+        handle.cancel()
+
+        return
+      }
+
       setStatus('listening')
       // Clear any prior turn-timeout before arming a fresh one. Each listen
       // cycle reassigns turnTimeoutRef; without clearing first, a stale 60s
@@ -254,6 +330,10 @@ export function useVoiceConversation({
       clearTurnTimeout()
       turnTimeoutRef.current = window.setTimeout(() => void handleTurn(), 60_000)
     } catch (error) {
+      if (!isCurrent()) {
+        return
+      }
+
       notifyError(error, voiceCopy.couldNotStartSession)
       pendingStartRef.current = false
       setStatus('idle')
@@ -297,7 +377,7 @@ export function useVoiceConversation({
 
       setStatus('idle')
     },
-    [consumePendingResponse]
+    [consumePendingResponse, dropSpeechSession]
   )
 
   /**
@@ -307,7 +387,17 @@ export function useVoiceConversation({
    */
   const submitCapturedUtterance = useCallback(
     async (audio: Blob | null) => {
+      const conversationEpoch = conversationEpochRef.current
+      const captureEpoch = captureEpochRef.current
+
+      const isCurrent = () =>
+        conversationEpochRef.current === conversationEpoch && captureEpochRef.current === captureEpoch
+
       const resumeListening = () => {
+        if (!isCurrent()) {
+          return
+        }
+
         if (enabledRef.current && !mutedRef.current) {
           pendingStartRef.current = true
         }
@@ -325,6 +415,10 @@ export function useVoiceConversation({
 
       try {
         const transcript = (await onTranscribeAudio(audio)).trim()
+
+        if (!isCurrent()) {
+          return
+        }
 
         if (!transcript) {
           resumeListening()
@@ -349,19 +443,32 @@ export function useVoiceConversation({
 
         while (busyRef.current && Date.now() < deadline) {
           await new Promise(resolve => window.setTimeout(resolve, 100))
+
+          if (!isCurrent()) {
+            return
+          }
         }
 
         awaitingSpokenResponseRef.current = true
         dropSpeechSession()
         consumePendingResponse()
         await onSubmit(transcript)
+
+        if (!isCurrent()) {
+          return
+        }
+
         setStatus('thinking')
       } catch (error) {
+        if (!isCurrent()) {
+          return
+        }
+
         notifyError(error, voiceCopy.transcriptionFailed)
         resumeListening()
       }
     },
-    [consumePendingResponse, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [consumePendingResponse, dropSpeechSession, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   /**
@@ -383,9 +490,19 @@ export function useVoiceConversation({
       return
     }
 
+    const conversationEpoch = conversationEpochRef.current
+    const captureEpoch = captureEpochRef.current
+
+    const isCurrent = () =>
+      conversationEpochRef.current === conversationEpoch && captureEpochRef.current === captureEpoch
+
     stopBargeMonitorRef.current = monitorSpeechDuringPlayback({
       isPlaying: () => $voicePlayback.get().status === 'speaking',
       onSpeech: () => {
+        if (!isCurrent()) {
+          return
+        }
+
         bargeCapturePendingRef.current = true
         bargedRef.current = true
         markVoicePlaybackInterrupted()
@@ -398,6 +515,10 @@ export function useVoiceConversation({
         }
       },
       onUtterance: audio => {
+        if (!isCurrent()) {
+          return
+        }
+
         bargeCapturePendingRef.current = false
         stopBargeMonitorRef.current = null
         void submitCapturedUtterance(audio)
@@ -436,8 +557,10 @@ export function useVoiceConversation({
   /** Whole-text fallback: wait for the reply to complete, then speak it. */
   const awaitFallbackSpeech = useCallback(
     (responseId: string) => {
+      const conversationEpoch = conversationEpochRef.current
+
       const poll = () => {
-        if (responseIdRef.current !== responseId) {
+        if (conversationEpochRef.current !== conversationEpoch || responseIdRef.current !== responseId) {
           return
         }
 
@@ -459,16 +582,20 @@ export function useVoiceConversation({
         // this is a safety net for read-aloud-style entries into the loop.
         ensureBargeMonitor()
 
-        const playback = playSpeechText(response.text, { source: 'voice-conversation' })
+        const playback = playSpeechText(response.text, { ownerRoute, source: 'voice-conversation' })
         // playSpeechText performs its normal cleanup synchronously before
         // returning. Capture the sequence after that internal increment so
         // only a later, external stop suppresses the next listen cycle.
         speechStartSequenceRef.current = $voicePlayback.get().sequence
 
         void playback
-          .catch(error => notifyError(error, voiceCopy.playbackFailed))
+          .catch(error => {
+            if (conversationEpochRef.current === conversationEpoch) {
+              notifyError(error, voiceCopy.playbackFailed)
+            }
+          })
           .finally(() => {
-            if (responseIdRef.current === responseId) {
+            if (conversationEpochRef.current === conversationEpoch && responseIdRef.current === responseId) {
               awaitingSpokenResponseRef.current = false
               settleAfterSpeech(bargedRef.current)
             }
@@ -477,7 +604,7 @@ export function useVoiceConversation({
 
       poll()
     },
-    [ensureBargeMonitor, pendingResponse, settleAfterSpeech, voiceCopy.playbackFailed]
+    [ensureBargeMonitor, ownerRoute, pendingResponse, settleAfterSpeech, voiceCopy.playbackFailed]
   )
 
   /**
@@ -487,6 +614,22 @@ export function useVoiceConversation({
    */
   const openLiveSpeech = useCallback(
     (responseId: string) => {
+      const conversationEpoch = conversationEpochRef.current
+      const setupKey = `${conversationEpoch}\0${responseId}`
+
+      if (speechSetupKeyRef.current === setupKey) {
+        return
+      }
+
+      speechSetupKeyRef.current = setupKey
+      const setupAttempt = ++speechSetupAttemptRef.current
+
+      const isCurrent = () =>
+        speechSetupAttemptRef.current === setupAttempt &&
+        conversationEpochRef.current === conversationEpoch &&
+        speechSetupKeyRef.current === setupKey &&
+        responseIdRef.current === responseId
+
       const sequenceBeforeStart = $voicePlayback.get().sequence
 
       responseIdRef.current = responseId
@@ -500,14 +643,10 @@ export function useVoiceConversation({
       ensureBargeMonitor()
 
       void (async () => {
-        const session = await startSpeechStream({ source: 'voice-conversation' })
+        const session = await startSpeechStream({ isCurrent, ownerRoute, source: 'voice-conversation' })
 
         // The session may resolve after the loop moved on (barge, disable).
-        if (responseIdRef.current !== responseId) {
-          if (session) {
-            stopVoicePlayback()
-          }
-
+        if (!isCurrent()) {
           return
         }
 
@@ -555,7 +694,11 @@ export function useVoiceConversation({
         const outcome = await session.done
         window.clearInterval(feedTimer)
 
-        if (responseIdRef.current !== responseId) {
+        if (
+          conversationEpochRef.current !== conversationEpoch ||
+          speechSetupKeyRef.current !== setupKey ||
+          responseIdRef.current !== responseId
+        ) {
           return
         }
 
@@ -569,7 +712,7 @@ export function useVoiceConversation({
         settleAfterSpeech(bargedRef.current)
       })()
     },
-    [awaitFallbackSpeech, ensureBargeMonitor, feedSpeechSession, settleAfterSpeech]
+    [awaitFallbackSpeech, ensureBargeMonitor, feedSpeechSession, ownerRoute, settleAfterSpeech]
   )
 
   const start = useCallback(async () => {
@@ -584,6 +727,9 @@ export function useVoiceConversation({
       return
     }
 
+    stopVoicePlayback()
+    conversationEpochRef.current += 1
+    captureEpochRef.current += 1
     setMuted(false)
     awaitingSpokenResponseRef.current = false
     dropSpeechSession()
@@ -592,6 +738,7 @@ export function useVoiceConversation({
     await startListening()
   }, [
     consumePendingResponse,
+    dropSpeechSession,
     onFatalError,
     onTranscribeAudio,
     startListening,
@@ -600,6 +747,8 @@ export function useVoiceConversation({
   ])
 
   const end = useCallback(async () => {
+    conversationEpochRef.current += 1
+    captureEpochRef.current += 1
     pendingStartRef.current = false
     clearTurnTimeout()
     stopVoicePlayback()
@@ -610,7 +759,7 @@ export function useVoiceConversation({
     consumePendingResponse()
     setMuted(false)
     setStatus('idle')
-  }, [consumePendingResponse, handle])
+  }, [consumePendingResponse, dropSpeechSession, handle])
 
   const stopTurn = useCallback(() => {
     if (statusRef.current === 'listening') {
@@ -619,20 +768,28 @@ export function useVoiceConversation({
   }, [handleTurn])
 
   const toggleMute = useCallback(() => {
-    setMuted(value => {
-      const next = !value
+    const next = !mutedRef.current
 
-      if (next) {
-        clearTurnTimeout()
-        handle.cancel()
+    mutedRef.current = next
+    setMuted(next)
+
+    if (next) {
+      captureEpochRef.current += 1
+      pendingStartRef.current = false
+      clearTurnTimeout()
+      handle.cancel()
+      turnClosingRef.current = false
+      // Muting owns only capture. Live TTS remains authoritative until its
+      // session settles, so unmuting cannot open a microphone under playback.
+      stopBargeCapture()
+
+      if (statusRef.current === 'listening' || statusRef.current === 'transcribing') {
         setStatus('idle')
-      } else if (enabledRef.current && !busyRef.current && statusRef.current === 'idle') {
-        pendingStartRef.current = true
       }
-
-      return next
-    })
-  }, [handle])
+    } else if (enabledRef.current && !busyRef.current && statusRef.current === 'idle') {
+      pendingStartRef.current = true
+    }
+  }, [handle, stopBargeCapture])
 
   useEffect(() => {
     if (!enabled) {
@@ -717,7 +874,17 @@ export function useVoiceConversation({
     if (pendingStartRef.current) {
       void startListening()
     }
-  }, [busy, enabled, muted, ensureBargeMonitor, openLiveSpeech, pendingResponse, startListening, status])
+  }, [
+    busy,
+    dropSpeechSession,
+    enabled,
+    ensureBargeMonitor,
+    muted,
+    openLiveSpeech,
+    pendingResponse,
+    startListening,
+    status
+  ])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {

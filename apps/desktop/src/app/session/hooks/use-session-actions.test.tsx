@@ -21,7 +21,7 @@ import {
 } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $clarifyRequests, clearClarifyRequest, setClarifyRequest } from '@/store/clarify'
-import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import { $composerNewChatGeneration, clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
 import { requestGatewayForAgent, requestGatewayForProfile } from '@/store/gateway'
 import { $pinnedSessionIds } from '@/store/layout'
 import { $activeGatewayProfile, $newChatProfile, $newChatRoute, $profiles, ensureGatewayProfile } from '@/store/profile'
@@ -41,13 +41,16 @@ import {
   $currentModel,
   $currentProvider,
   $currentReasoningEffort,
+  $currentUsage,
   $messages,
   $messagingSessions,
   $newChatWorkspaceTarget,
+  $primarySessionOwnerIntent,
   $resumeFailedSessionId,
   $selectedStoredSessionId,
   $sessions,
   $turnStartedAt,
+  _resetSessionOwnerHintsForTests,
   getSessionOwnerHint,
   knownSessionOwner,
   sessionMatchesStoredId,
@@ -65,14 +68,18 @@ import {
   setMessages,
   setMessagingSessions,
   setNewChatWorkspaceTarget,
+  setPrimarySessionOwnerIntent,
   setResumeFailedSessionId,
   setSelectedStoredSessionId,
+  setSessionOwnerHint,
   setSessions,
   setTurnStartedAt
 } from '@/store/session'
 import { requestForSessionProfile, type SessionProfileRoute } from '@/store/session-request-router'
-import { $sessionTiles, sessionTileOwnerRoute } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, sessionTileOwnerRoute } from '@/store/session-states'
 import { $sessionSeenCounts, $unreadFinishedMarkers } from '@/store/session-unread'
+import { $transcriptTailBySessionId, recordTranscriptTail, transcriptTailState } from '@/store/transcript-tail'
+import { loadTranscriptTail, saveTranscriptTail } from '@/store/transcript-tail-cache'
 
 import sessionResumeActiveTurn from '../../../../../../tests/fixtures/session-resume-active-turn.json'
 import { deferred } from '../../../test/deferred'
@@ -148,13 +155,17 @@ function Harness({
   navigate = vi.fn(),
   onReady,
   requestGateway,
-  selectedStoredSessionId = null
+  runtimeIdByStoredSessionIdRef,
+  selectedStoredSessionId = null,
+  sessionStateByRuntimeIdRef
 }: {
   activeSessionId?: null | string
   navigate?: ReturnType<typeof vi.fn>
   onReady: (handle: HarnessHandle) => void
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+  runtimeIdByStoredSessionIdRef?: MutableRefObject<Map<string, string>>
   selectedStoredSessionId?: null | string
+  sessionStateByRuntimeIdRef?: MutableRefObject<Map<string, ClientSessionState>>
 }) {
   const ref = <T,>(value: T): MutableRefObject<T> => ({ current: value })
 
@@ -169,10 +180,10 @@ function Harness({
     navigate: navigate as never,
     requestGateway,
     resetViewSync: vi.fn(),
-    runtimeIdByStoredSessionIdRef: ref(new Map<string, string>()),
+    runtimeIdByStoredSessionIdRef: runtimeIdByStoredSessionIdRef ?? ref(new Map<string, string>()),
     selectedStoredSessionId,
     selectedStoredSessionIdRef: ref(selectedStoredSessionId),
-    sessionStateByRuntimeIdRef: ref(new Map<string, ClientSessionState>()),
+    sessionStateByRuntimeIdRef: sessionStateByRuntimeIdRef ?? ref(new Map<string, ClientSessionState>()),
     syncSessionStateToView: vi.fn(),
     updateSessionState: () => ({}) as ClientSessionState
   })
@@ -513,7 +524,24 @@ async function createWith(
 }
 
 describe('startFreshSessionDraft', () => {
-  afterEach(() => cleanup())
+  afterEach(() => {
+    cleanup()
+    $composerNewChatGeneration.set(0)
+  })
+
+  it('rotates the renderer storage identity for each fresh draft', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+    let handle: HarnessHandle | null = null
+
+    render(<Harness navigate={vi.fn()} onReady={value => (handle = value)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    const before = $composerNewChatGeneration.get()
+
+    act(() => handle!.startFreshSessionDraft({ preserveRoute: true, workspaceTarget: null }))
+
+    expect($composerNewChatGeneration.get()).not.toBe(before)
+  })
 
   it('can reset machine-bound session state without closing the current overlay route', async () => {
     const navigate = vi.fn()
@@ -1509,7 +1537,12 @@ function BranchHarness({
   activeSessionId?: string | null
   navigate?: ReturnType<typeof vi.fn>
   onCurrentReady?: (branchCurrentSession: (messageId?: string) => Promise<boolean>) => void
-  onReady: (branchStoredSession: (storedSessionId: string, sessionProfile?: string | null) => Promise<boolean>) => void
+  onReady: (
+    branchStoredSession: (
+      storedSessionId: string,
+      sessionOwner?: SessionProfileRoute | null | string
+    ) => Promise<boolean>
+  ) => void
   onRefs?: (refs: {
     activeSessionIdRef: MutableRefObject<string | null>
     selectedStoredSessionIdRef: MutableRefObject<string | null>
@@ -1557,6 +1590,56 @@ describe('branchStoredSession desktop source tagging', () => {
     $sessionTiles.set([])
     setSelectedStoredSessionId(null)
     vi.restoreAllMocks()
+  })
+
+  it('branches a duplicate id on the exact owner connection', async () => {
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    const ownerA = storedSession({
+      connection_id: 'source-a',
+      id: 'shared-parent',
+      message_count: 1,
+      profile: 'worker'
+    })
+
+    const ownerB = storedSession({
+      connection_id: 'source-b',
+      id: 'shared-parent',
+      message_count: 1,
+      profile: 'worker'
+    })
+
+    setSessions([ownerA, ownerB])
+    vi.mocked(getAllSessionMessages).mockResolvedValue({
+      messages: [{ content: 'branch owner B', role: 'user', timestamp: 1 }],
+      session_id: 'shared-parent'
+    } as never)
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({
+      session_id: 'branch-runtime-b',
+      stored_session_id: 'branch-stored-b'
+    } as never)
+
+    const ambientRequest = vi.fn(async () => ({}) as never)
+
+    let branchStoredSession: ((storedSessionId: string, ownerRoute?: SessionProfileRoute) => Promise<boolean>) | null =
+      null
+
+    render(<BranchHarness onReady={branch => (branchStoredSession = branch)} requestGateway={ambientRequest} />)
+    await waitFor(() => expect(branchStoredSession).not.toBeNull())
+
+    await expect(branchStoredSession!('shared-parent', ownerRoute)).resolves.toBe(true)
+
+    expect(getAllSessionMessages).toHaveBeenCalledWith('shared-parent', {
+      connectionId: 'source-b',
+      profile: 'worker'
+    })
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      'source-b',
+      'worker',
+      'session.create',
+      expect.objectContaining({ parent_session_id: 'shared-parent', profile: 'worker' })
+    )
+    expect(ambientRequest).not.toHaveBeenCalledWith('session.create', expect.anything())
   })
 
   it('opens the branch as the primary session in the main workspace (#93444)', async () => {
@@ -1972,6 +2055,39 @@ describe('resumeSession drops a redundant tile when the session loads into main'
     expect($selectedStoredSessionId.get()).toBe('stored-1')
   })
 
+  it('closes only the resumed exact-owner tile when raw ids collide', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+
+    setSessions([
+      storedSession({ connection_id: ownerA.connectionId, id: 'shared-resume', profile: ownerA.profile }),
+      storedSession({ connection_id: ownerB.connectionId, id: 'shared-resume', profile: ownerB.profile })
+    ])
+    $sessionTiles.set([
+      { ownerRoute: ownerA, storedSessionId: 'shared-resume' },
+      { ownerRoute: ownerB, storedSessionId: 'shared-resume' }
+    ])
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({
+      info: {},
+      messages: [],
+      session_id: 'runtime-a'
+    } as never)
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({ messages: [] } as never)
+
+    let resume:
+      ((storedSessionId: string, replaceRoute?: boolean, ownerRoute?: SessionProfileRoute) => Promise<unknown>) | null =
+      null
+
+    render(<ResumeHarness onReady={next => (resume = next)} requestGateway={vi.fn(async () => ({}) as never)} />)
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    await resume!('shared-resume', true, ownerA)
+
+    expect($sessionTiles.get()).toEqual([
+      expect.objectContaining({ ownerRoute: ownerB, storedSessionId: 'shared-resume' })
+    ])
+  })
+
   it('leaves OTHER sessions tiles untouched', async () => {
     $sessionTiles.set([{ storedSessionId: 'stored-1' }, { storedSessionId: 'stored-2' }])
 
@@ -2061,6 +2177,70 @@ describe('resumeSession warm-cache mapping integrity', () => {
     )
     expect(requestGatewayForProfile).not.toHaveBeenCalled()
     expect(ambientRequest).not.toHaveBeenCalled()
+  })
+
+  it('keeps concurrent duplicate-id resumes independent for two captured owners', async () => {
+    const ownerA: SessionProfileRoute = { connectionId: 'source-a', mode: 'remote', profile: 'worker' }
+    const ownerB: SessionProfileRoute = { connectionId: 'source-b', mode: 'remote', profile: 'worker' }
+    const resumeAResult = deferred<SessionResumeResponse>()
+    const resumeBResult = deferred<SessionResumeResponse>()
+
+    setSessions([
+      storedSession({ connection_id: ownerA.connectionId, id: 'stored-shared', profile: ownerA.profile }),
+      storedSession({ connection_id: ownerB.connectionId, id: 'stored-shared', profile: ownerB.profile })
+    ])
+    vi.mocked(getSession).mockImplementation(async (_id, scope) =>
+      storedSession({
+        connection_id: scope && typeof scope === 'object' ? (scope.connectionId ?? undefined) : undefined,
+        id: 'stored-shared',
+        profile: 'worker'
+      })
+    )
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-shared' } as never)
+    vi.mocked(requestGatewayForAgent).mockImplementation(async (connectionId, _profile, method) => {
+      if (method !== 'session.resume') {
+        return {} as never
+      }
+
+      return (connectionId === ownerA.connectionId ? resumeAResult.promise : resumeBResult.promise) as never
+    })
+
+    let resumeA: ((id: string, replace?: boolean, owner?: SessionProfileRoute) => Promise<unknown>) | null = null
+    let resumeB: ((id: string, replace?: boolean, owner?: SessionProfileRoute) => Promise<unknown>) | null = null
+
+    render(
+      <>
+        <ResumeHarness onReady={ready => (resumeA = ready)} requestGateway={vi.fn(async () => ({}) as never)} />
+        <ResumeHarness onReady={ready => (resumeB = ready)} requestGateway={vi.fn(async () => ({}) as never)} />
+      </>
+    )
+    await waitFor(() => expect(resumeA && resumeB).toBeTruthy())
+
+    const pendingA = resumeA!('stored-shared', true, ownerA)
+    const pendingB = resumeB!('stored-shared', true, ownerB)
+
+    await waitFor(() =>
+      expect(
+        vi.mocked(requestGatewayForAgent).mock.calls.filter(([, , method]) => method === 'session.resume')
+      ).toHaveLength(2)
+    )
+
+    resumeAResult.resolve({ info: {}, messages: [], resumed: 'stored-shared', session_id: 'rt-owner-a' } as never)
+    resumeBResult.resolve({ info: {}, messages: [], resumed: 'stored-shared', session_id: 'rt-owner-b' } as never)
+    await Promise.all([pendingA, pendingB])
+
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      ownerA.connectionId,
+      ownerA.profile,
+      'session.resume',
+      expect.objectContaining({ session_id: 'stored-shared' })
+    )
+    expect(requestGatewayForAgent).toHaveBeenCalledWith(
+      ownerB.connectionId,
+      ownerB.profile,
+      'session.resume',
+      expect.objectContaining({ session_id: 'stored-shared' })
+    )
   })
 
   it('pins metadata, transcript, resume, activate, and usage to the captured connection', async () => {
@@ -3626,6 +3806,15 @@ describe('removeSession / archiveSession profile routing (#78836)', () => {
     $sessionMutationsInFlight.set(new Set())
     $sessionSeenCounts.set({})
     $unreadFinishedMarkers.set({})
+    $sessionTiles.set([])
+    $sessionStates.set({})
+    $transcriptTailBySessionId.set({})
+    setActiveSessionId(null)
+    setMessages([])
+    setPrimarySessionOwnerIntent(null)
+    setSelectedStoredSessionId(null)
+    _resetSessionOwnerHintsForTests({ storage: true })
+    window.localStorage.clear()
     mockDeleteSession.mockReset()
     mockGetSession.mockReset()
     mockSetSessionArchived.mockReset()
@@ -3643,6 +3832,16 @@ describe('removeSession / archiveSession profile routing (#78836)', () => {
     $sessionMutationsInFlight.set(new Set())
     $sessionSeenCounts.set({})
     $unreadFinishedMarkers.set({})
+    $sessionTiles.set([])
+    $sessionStates.set({})
+    $transcriptTailBySessionId.set({})
+    setActiveSessionId(null)
+    setMessages([])
+    setPrimarySessionOwnerIntent(null)
+    setSelectedStoredSessionId(null)
+    _resetSessionOwnerHintsForTests({ storage: true })
+    window.localStorage.clear()
+    vi.mocked(requestGatewayForAgent).mockClear()
   })
 
   async function readyActions() {
@@ -3652,6 +3851,466 @@ describe('removeSession / archiveSession profile routing (#78836)', () => {
 
     return handle!
   }
+
+  it('deletes and evicts only the clicked exact owner when raw ids collide', async () => {
+    const sourceA = storedSession({ connection_id: 'source-a', id: 'shared', profile: 'worker' })
+    const sourceB = storedSession({ connection_id: 'source-b', id: 'shared', profile: 'worker' })
+    setSessions([sourceA, sourceB])
+    mockDeleteSession.mockResolvedValue({ ok: true })
+
+    const handle = await readyActions()
+    await act(async () => {
+      await handle.removeSession('shared', { connectionId: 'source-b', profile: 'worker' })
+    })
+
+    expect(mockDeleteSession).toHaveBeenCalledWith('shared', {
+      connectionId: 'source-b',
+      profile: 'worker'
+    })
+    expect($sessions.get()).toEqual([sourceA])
+  })
+
+  it('restores only the clicked exact owner after a duplicate-id delete fails', async () => {
+    const sourceA = storedSession({ connection_id: 'source-a', id: 'shared', profile: 'worker' })
+    const sourceB = storedSession({ connection_id: 'source-b', id: 'shared', profile: 'worker' })
+    setSessions([sourceA, sourceB])
+    mockDeleteSession.mockRejectedValue(new Error('backend down'))
+
+    const handle = await readyActions()
+    await act(async () => {
+      await handle.removeSession('shared', { connectionId: 'source-b', profile: 'worker' })
+    })
+
+    expect(mockDeleteSession).toHaveBeenCalledWith('shared', {
+      connectionId: 'source-b',
+      profile: 'worker'
+    })
+    expect($sessions.get()).toEqual([sourceB, sourceA])
+  })
+
+  it('restores the selected owner intent and owner-matched row usage after duplicate-id rollback', async () => {
+    const ownerA = { connectionId: 'source-a', profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', profile: 'worker' }
+
+    const sourceA = storedSession({
+      connection_id: ownerA.connectionId,
+      id: 'shared-selected-rollback',
+      input_tokens: 11,
+      output_tokens: 7,
+      profile: ownerA.profile
+    })
+
+    const sourceB = storedSession({
+      connection_id: ownerB.connectionId,
+      id: 'shared-selected-rollback',
+      input_tokens: 90,
+      output_tokens: 20,
+      profile: ownerB.profile,
+      source: 'telegram'
+    })
+
+    setSessions([sourceA])
+    setMessagingSessions([sourceB])
+    setPrimarySessionOwnerIntent({ ownerRoute: ownerA, storedSessionId: 'shared-selected-rollback' })
+    mockDeleteSession.mockRejectedValue(new Error('backend down'))
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({} as never)
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId="runtime-a"
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        selectedStoredSessionId="shared-selected-rollback"
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('shared-selected-rollback', ownerA)
+    })
+
+    expect($primarySessionOwnerIntent.get()).toEqual({
+      ownerRoute: ownerA,
+      storedSessionId: 'shared-selected-rollback'
+    })
+    expect($currentUsage.get()).toMatchObject({ input: 11, output: 7, total: 18 })
+  })
+
+  it('restores duplicate-id delete failure as exact-owner unbound state without reviving the closed runtime', async () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    const sourceA = storedSession({
+      connection_id: ownerA.connectionId,
+      id: 'duplicate-delete-fail',
+      profile: 'worker'
+    })
+
+    const sourceB = storedSession({
+      connection_id: ownerB.connectionId,
+      id: 'duplicate-delete-fail',
+      profile: 'worker'
+    })
+
+    const previousMessages = [
+      { id: 'delete-kept-message', parts: [{ text: 'still here', type: 'text' }], role: 'assistant' }
+    ] as never
+
+    const navigate = vi.fn()
+
+    const runtimeBindings: MutableRefObject<Map<string, string>> = {
+      current: new Map([['duplicate-delete-fail', 'runtime-b']])
+    }
+
+    const runtimeStates: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([
+        ['runtime-a', createClientSessionState('duplicate-delete-fail')],
+        ['runtime-b', createClientSessionState('duplicate-delete-fail')]
+      ])
+    }
+
+    setSessions([sourceA, sourceB])
+    setActiveSessionId('runtime-b')
+    setSelectedStoredSessionId('duplicate-delete-fail')
+    setPrimarySessionOwnerIntent({ ownerRoute: ownerB, storedSessionId: 'duplicate-delete-fail' })
+    setMessages(previousMessages)
+    $sessionStates.set({
+      'runtime-a': createClientSessionState('duplicate-delete-fail'),
+      'runtime-b': createClientSessionState('duplicate-delete-fail')
+    })
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({} as never)
+    mockDeleteSession.mockRejectedValue(new Error('backend down'))
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId="runtime-b"
+        navigate={navigate}
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        runtimeIdByStoredSessionIdRef={runtimeBindings}
+        selectedStoredSessionId="duplicate-delete-fail"
+        sessionStateByRuntimeIdRef={runtimeStates}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('duplicate-delete-fail', ownerB)
+    })
+
+    expect(requestGatewayForAgent).toHaveBeenCalledWith('source-b', 'worker', 'session.close', {
+      session_id: 'runtime-b'
+    })
+    expect($sessions.get()).toEqual([sourceB, sourceA])
+    expect($selectedStoredSessionId.get()).toBe('duplicate-delete-fail')
+    expect($primarySessionOwnerIntent.get()).toEqual({
+      ownerRoute: ownerB,
+      storedSessionId: 'duplicate-delete-fail'
+    })
+    expect($messages.get()).toEqual(previousMessages)
+    expect(navigate).toHaveBeenLastCalledWith(sessionRoute('duplicate-delete-fail'), { replace: true })
+    expect($activeSessionId.get()).toBeNull()
+    expect(runtimeBindings.current.has('duplicate-delete-fail')).toBe(false)
+    expect(runtimeStates.current.has('runtime-b')).toBe(false)
+    expect(runtimeStates.current.has('runtime-a')).toBe(true)
+    expect($sessionStates.get()['runtime-b']).toBeUndefined()
+    expect($sessionStates.get()['runtime-a']).toBeDefined()
+  })
+
+  it('uses only owner-proven aliases for raw legacy cleanup', async () => {
+    const sourceA = storedSession({
+      _lineage_root_id: 'root-a',
+      connection_id: 'source-a',
+      id: 'shared',
+      profile: 'worker'
+    })
+
+    const sourceB = storedSession({
+      _lineage_root_id: 'root-b',
+      connection_id: 'source-b',
+      id: 'shared',
+      profile: 'worker'
+    })
+
+    setSessions([sourceA, sourceB])
+    $pinnedSessionIds.set(['shared', 'root-a', 'root-b'])
+    mockDeleteSession.mockResolvedValue({ ok: true })
+
+    const handle = await readyActions()
+    await act(async () => {
+      await handle.removeSession('shared', { connectionId: 'source-b', profile: 'worker' })
+    })
+
+    expect($removedSessionIds.get().has('shared')).toBe(false)
+    expect($removedSessionIds.get().has('root-b')).toBe(true)
+    expect($pinnedSessionIds.get()).toEqual(['shared', 'root-a'])
+  })
+
+  it('cleans only the exact owner persisted tail and route hint', async () => {
+    const sourceA = { connectionId: 'source-a', profile: 'worker' }
+    const sourceB = { connectionId: 'source-b', profile: 'worker' }
+    const tail = (id: string) => [{ id, parts: [{ text: id, type: 'text' }], role: 'assistant' }] as never
+    setSessions([
+      storedSession({ connection_id: sourceA.connectionId, id: 'shared-cleanup', profile: sourceA.profile }),
+      storedSession({ connection_id: sourceB.connectionId, id: 'shared-cleanup', profile: sourceB.profile })
+    ])
+    saveTranscriptTail('shared-cleanup', tail('source-a-tail'), sourceA)
+    saveTranscriptTail('shared-cleanup', tail('source-b-tail'), sourceB)
+    setSessionOwnerHint('shared-cleanup', sourceA)
+    setSessionOwnerHint('shared-cleanup', sourceB)
+    mockDeleteSession.mockResolvedValue({ ok: true })
+
+    const handle = await readyActions()
+    await act(async () => {
+      await handle.removeSession('shared-cleanup', sourceB)
+    })
+
+    expect(loadTranscriptTail('shared-cleanup', sourceA)?.[0]?.id).toBe('source-a-tail')
+    expect(loadTranscriptTail('shared-cleanup', sourceB)).toBeNull()
+    expect(getSessionOwnerHint('shared-cleanup', sourceA)).toEqual(sourceA)
+    expect(getSessionOwnerHint('shared-cleanup', sourceB)).toBeUndefined()
+  })
+
+  it('clears only the deleted local owner in-memory transcript tail aliases', async () => {
+    const sourceA = { connectionId: 'local', mode: 'local' as const, profile: 'worker-a' }
+    const sourceB = { connectionId: 'local', mode: 'local' as const, profile: 'worker-b' }
+
+    const page = {
+      messages: [],
+      pagination: { limit: 1, offset: 0, order: 'latest', returned: 0 }
+    } as never
+
+    setSessions([
+      storedSession({ id: 'shared-local-tail', profile: sourceA.profile }),
+      storedSession({ id: 'shared-local-tail', profile: sourceB.profile })
+    ])
+    recordTranscriptTail('shared-local-tail', page, sourceA.profile)
+    recordTranscriptTail('shared-local-tail', page, sourceB.profile)
+    mockDeleteSession.mockResolvedValue({ ok: true })
+
+    const handle = await readyActions()
+    await act(async () => {
+      await handle.removeSession('shared-local-tail', sourceB)
+    })
+
+    expect(transcriptTailState('shared-local-tail', sourceA.profile)).toBeDefined()
+    expect(transcriptTailState('shared-local-tail', sourceB.profile)).toBeUndefined()
+  })
+
+  it('does not close a selected same-id runtime owned by another connection', async () => {
+    const sourceA = { connectionId: 'source-a', profile: 'worker' }
+    const sourceB = { connectionId: 'source-b', profile: 'worker' }
+    const navigate = vi.fn()
+    setSessions([
+      storedSession({ connection_id: sourceA.connectionId, id: 'shared-selected', profile: sourceA.profile }),
+      storedSession({ connection_id: sourceB.connectionId, id: 'shared-selected', profile: sourceB.profile })
+    ])
+    setPrimarySessionOwnerIntent({ ownerRoute: sourceA, storedSessionId: 'shared-selected' })
+    mockDeleteSession.mockResolvedValue({ ok: true })
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({} as never)
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId="runtime-a"
+        navigate={navigate}
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        selectedStoredSessionId="shared-selected"
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('shared-selected', sourceB)
+    })
+
+    expect(vi.mocked(requestGatewayForAgent).mock.calls.filter(call => call[2] === 'session.close')).toEqual([])
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('evicts the selected primary exact stored-runtime binding and warm state after deletion', async () => {
+    const sourceA = { connectionId: 'source-a', profile: 'worker' }
+
+    const runtimeBindings: MutableRefObject<Map<string, string>> = {
+      current: new Map([['selected-cleanup', 'runtime-a']])
+    }
+
+    const runtimeStates: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['runtime-a', createClientSessionState('selected-cleanup')]])
+    }
+
+    setSessions([
+      storedSession({ connection_id: sourceA.connectionId, id: 'selected-cleanup', profile: sourceA.profile })
+    ])
+    setPrimarySessionOwnerIntent({ ownerRoute: sourceA, storedSessionId: 'selected-cleanup' })
+    $sessionStates.set({ 'runtime-a': createClientSessionState('selected-cleanup') })
+    mockDeleteSession.mockResolvedValue({ ok: true })
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({} as never)
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId="runtime-a"
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        runtimeIdByStoredSessionIdRef={runtimeBindings}
+        selectedStoredSessionId="selected-cleanup"
+        sessionStateByRuntimeIdRef={runtimeStates}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('selected-cleanup', sourceA)
+    })
+
+    expect(runtimeBindings.current.has('selected-cleanup')).toBe(false)
+    expect(runtimeStates.current.has('runtime-a')).toBe(false)
+    expect($sessionStates.get()['runtime-a']).toBeUndefined()
+  })
+
+  it('keeps another owner binding while evicting the deleted selected primary runtime', async () => {
+    const sourceA = { connectionId: 'source-a', profile: 'worker' }
+    const sourceB = { connectionId: 'source-b', profile: 'worker' }
+
+    const runtimeBindings: MutableRefObject<Map<string, string>> = {
+      current: new Map([['shared-primary-cleanup', 'runtime-b']])
+    }
+
+    const runtimeStates: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([
+        ['runtime-a', createClientSessionState('shared-primary-cleanup')],
+        ['runtime-b', createClientSessionState('shared-primary-cleanup')]
+      ])
+    }
+
+    setSessions([
+      storedSession({ connection_id: sourceA.connectionId, id: 'shared-primary-cleanup', profile: sourceA.profile }),
+      storedSession({ connection_id: sourceB.connectionId, id: 'shared-primary-cleanup', profile: sourceB.profile })
+    ])
+    setPrimarySessionOwnerIntent({ ownerRoute: sourceA, storedSessionId: 'shared-primary-cleanup' })
+    $sessionStates.set({
+      'runtime-a': createClientSessionState('shared-primary-cleanup'),
+      'runtime-b': createClientSessionState('shared-primary-cleanup')
+    })
+    mockDeleteSession.mockResolvedValue({ ok: true })
+    vi.mocked(requestGatewayForAgent).mockResolvedValue({} as never)
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId="runtime-a"
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        runtimeIdByStoredSessionIdRef={runtimeBindings}
+        selectedStoredSessionId="shared-primary-cleanup"
+        sessionStateByRuntimeIdRef={runtimeStates}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('shared-primary-cleanup', sourceA)
+    })
+
+    expect(runtimeBindings.current.get('shared-primary-cleanup')).toBe('runtime-b')
+    expect(runtimeStates.current.has('runtime-a')).toBe(false)
+    expect(runtimeStates.current.has('runtime-b')).toBe(true)
+    expect($sessionStates.get()['runtime-a']).toBeUndefined()
+    expect($sessionStates.get()['runtime-b']).toBeDefined()
+  })
+
+  it('keeps a same-id tile owned by another connection', async () => {
+    const sourceA = { connectionId: 'source-a', profile: 'worker' }
+    const sourceB = { connectionId: 'source-b', profile: 'worker' }
+    setSessions([
+      storedSession({ connection_id: sourceA.connectionId, id: 'shared-tile', profile: sourceA.profile }),
+      storedSession({ connection_id: sourceB.connectionId, id: 'shared-tile', profile: sourceB.profile })
+    ])
+
+    const runtimeBindings: MutableRefObject<Map<string, string>> = {
+      current: new Map([['shared-tile', 'runtime-a']])
+    }
+
+    const runtimeStates: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([['runtime-a', createClientSessionState('shared-tile')]])
+    }
+
+    $sessionTiles.set([{ ownerRoute: sourceA, runtimeId: 'runtime-a', storedSessionId: 'shared-tile' }])
+    mockDeleteSession.mockResolvedValue({ ok: true })
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        runtimeIdByStoredSessionIdRef={runtimeBindings}
+        sessionStateByRuntimeIdRef={runtimeStates}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('shared-tile', sourceB)
+    })
+
+    expect($sessionTiles.get()).toEqual([
+      { ownerRoute: sourceA, runtimeId: 'runtime-a', storedSessionId: 'shared-tile' }
+    ])
+    expect(runtimeBindings.current.get('shared-tile')).toBe('runtime-a')
+    expect(runtimeStates.current.has('runtime-a')).toBe(true)
+  })
+
+  it('closes and evicts only the deleted exact-owner tile when raw ids collide', async () => {
+    const sourceA = { connectionId: 'source-a', profile: 'worker' }
+    const sourceB = { connectionId: 'source-b', profile: 'worker' }
+    setSessions([
+      storedSession({ connection_id: sourceA.connectionId, id: 'owned-tile', profile: sourceA.profile }),
+      storedSession({ connection_id: sourceB.connectionId, id: 'owned-tile', profile: sourceB.profile })
+    ])
+
+    const runtimeBindings: MutableRefObject<Map<string, string>> = {
+      current: new Map([['owned-tile', 'runtime-b']])
+    }
+
+    const runtimeStates: MutableRefObject<Map<string, ClientSessionState>> = {
+      current: new Map([
+        ['runtime-a', createClientSessionState('owned-tile')],
+        ['runtime-b', createClientSessionState('owned-tile')]
+      ])
+    }
+
+    $sessionTiles.set([
+      { ownerRoute: sourceA, runtimeId: 'runtime-a', storedSessionId: 'owned-tile' },
+      { ownerRoute: sourceB, runtimeId: 'runtime-b', storedSessionId: 'owned-tile' }
+    ])
+    mockDeleteSession.mockResolvedValue({ ok: true })
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        runtimeIdByStoredSessionIdRef={runtimeBindings}
+        sessionStateByRuntimeIdRef={runtimeStates}
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.removeSession('owned-tile', sourceB)
+    })
+
+    expect($sessionTiles.get()).toEqual([
+      { ownerRoute: sourceA, runtimeId: 'runtime-a', storedSessionId: 'owned-tile' }
+    ])
+    expect(runtimeBindings.current.has('owned-tile')).toBe(false)
+    expect(runtimeStates.current.has('runtime-a')).toBe(true)
+    expect(runtimeStates.current.has('runtime-b')).toBe(false)
+  })
 
   it('DELETEs a stamped messaging session against its owning profile', async () => {
     mockDeleteSession.mockResolvedValue({ ok: true })
@@ -3726,6 +4385,72 @@ describe('removeSession / archiveSession profile routing (#78836)', () => {
     expect($pinnedSessionIds.get()).toEqual(['tg-roll'])
     expect($removedSessionIds.get().has('tg-roll')).toBe(false)
     expect($sessionMutationsInFlight.get().has('tg-roll')).toBe(false)
+  })
+
+  it('archives only the exact owner when duplicate ids exist', async () => {
+    const ownerA = storedSession({ connection_id: 'source-a', id: 'duplicate-arch', profile: 'worker' })
+    const ownerB = storedSession({ connection_id: 'source-b', id: 'duplicate-arch', profile: 'worker' })
+    const ownerRoute = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+
+    mockSetSessionArchived.mockResolvedValue({ ok: true })
+    setSessions([ownerA, ownerB])
+
+    const handle = await readyActions()
+    await act(async () => {
+      await handle.archiveSession('duplicate-arch', ownerRoute)
+    })
+
+    expect(mockSetSessionArchived).toHaveBeenCalledWith('duplicate-arch', true, {
+      connectionId: 'source-b',
+      profile: 'worker'
+    })
+    expect($sessions.get()).toEqual([ownerA])
+  })
+
+  it('restores a selected exact owner, transcript, route, and live runtime when duplicate-id archive fails', async () => {
+    const ownerA = { connectionId: 'source-a', mode: 'remote' as const, profile: 'worker' }
+    const ownerB = { connectionId: 'source-b', mode: 'remote' as const, profile: 'worker' }
+    const sourceA = storedSession({ connection_id: ownerA.connectionId, id: 'duplicate-arch-fail', profile: 'worker' })
+    const sourceB = storedSession({ connection_id: ownerB.connectionId, id: 'duplicate-arch-fail', profile: 'worker' })
+
+    const previousMessages = [
+      { id: 'kept-message', parts: [{ text: 'keep me', type: 'text' }], role: 'assistant' }
+    ] as never
+
+    const navigate = vi.fn()
+
+    setSessions([sourceA, sourceB])
+    setActiveSessionId('runtime-b')
+    setSelectedStoredSessionId('duplicate-arch-fail')
+    setPrimarySessionOwnerIntent({ ownerRoute: ownerB, storedSessionId: 'duplicate-arch-fail' })
+    setMessages(previousMessages)
+    mockSetSessionArchived.mockRejectedValue(new Error('backend down'))
+
+    let handle: HarnessHandle | null = null
+    render(
+      <Harness
+        activeSessionId="runtime-b"
+        navigate={navigate}
+        onReady={value => (handle = value)}
+        requestGateway={vi.fn(async () => ({}) as never)}
+        selectedStoredSessionId="duplicate-arch-fail"
+      />
+    )
+    await waitFor(() => expect(handle).not.toBeNull())
+
+    await act(async () => {
+      await handle!.archiveSession('duplicate-arch-fail', ownerB)
+    })
+
+    expect($sessions.get()).toEqual([sourceB, sourceA])
+    expect($selectedStoredSessionId.get()).toBe('duplicate-arch-fail')
+    expect($primarySessionOwnerIntent.get()).toEqual({
+      ownerRoute: ownerB,
+      storedSessionId: 'duplicate-arch-fail'
+    })
+    expect($messages.get()).toEqual(previousMessages)
+    expect(navigate).toHaveBeenLastCalledWith(sessionRoute('duplicate-arch-fail'), { replace: true })
+    expect($activeSessionId.get()).toBe('runtime-b')
   })
 
   it('archives a messaging row against its owning profile', async () => {

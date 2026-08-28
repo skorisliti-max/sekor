@@ -6,12 +6,19 @@ import { resetBrowseState } from '@/store/composer-input-history'
 import {
   $parkedQueueSessions,
   $queuedPromptsBySession,
-  getQueuedPrompts,
+  getLatestQueuedPrompts,
   MAX_AUTO_DRAIN_ATTEMPTS,
   type QueuedPromptEntry,
   removeQueuedPrompt,
   shouldAutoDrain
 } from '@/store/composer-queue'
+import { beginComposerQueueDrain, finishComposerQueueDrain } from '@/store/composer-queue-drain'
+import {
+  type ComposerStorageOwner,
+  decodeComposerStorageScopeKey,
+  normalizeComposerStorageOwner,
+  resolveComposerStorageScopeKey
+} from '@/store/composer-storage-scope'
 import { notify } from '@/store/notifications'
 import { $sessions, idsShareLineage } from '@/store/session'
 import { $workingSessionIds } from '@/store/session-states'
@@ -22,6 +29,7 @@ type SubmitQueuedPrompt = (text: string, options?: SubmitTextOptions) => Promise
 
 interface BackgroundQueueDrainOptions {
   enabled: boolean
+  owner: ComposerStorageOwner
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   selectedStoredSessionId: string | null
   submitText: SubmitQueuedPrompt
@@ -39,7 +47,7 @@ const BACKGROUND_DRAIN_RETRY_MS = 750
  */
 export function useBackgroundQueueDrain({
   enabled,
-  runtimeIdByStoredSessionIdRef,
+  owner,
   selectedStoredSessionId,
   submitText
 }: BackgroundQueueDrainOptions) {
@@ -48,7 +56,6 @@ export function useBackgroundQueueDrain({
   const parkedQueueSessions = useStore($parkedQueueSessions)
   const workingSessionIds = useStore($workingSessionIds)
   const submitTextRef = useRef(submitText)
-  const drainingSessionIdsRef = useRef(new Set<string>())
   const drainFailuresRef = useRef(new Map<string, number>())
   const retryTimersRef = useRef<number[]>([])
   const [retryTick, setRetryTick] = useState(0)
@@ -84,11 +91,11 @@ export function useBackgroundQueueDrain({
 
   const drainSessionQueue = useCallback(
     (sessionKey: string, entry: QueuedPromptEntry) => {
-      if (drainingSessionIdsRef.current.has(sessionKey)) {
+      const drain = beginComposerQueueDrain(sessionKey, entry.id)
+
+      if (!drain) {
         return
       }
-
-      drainingSessionIdsRef.current.add(sessionKey)
 
       const onFail = () => {
         const failures = (drainFailuresRef.current.get(entry.id) ?? 0) + 1
@@ -107,47 +114,62 @@ export function useBackgroundQueueDrain({
 
         scheduleRetry()
       }
+      void (async () => {
+        let acceptedEntry: QueuedPromptEntry | null = null
+        let failed = false
 
-      void Promise.resolve()
-        .then(async () => {
-          const liveEntry = getQueuedPrompts(sessionKey).find(candidate => candidate.id === entry.id)
+        try {
+          // A migration can hand the lock to another qualified key before this
+          // microtask runs. Resolve that scope, then match the entry only inside
+          // its exact owner namespace: entry ids are not an ownership boundary.
+          const liveScopeKey = resolveComposerStorageScopeKey(sessionKey)
+          const liveTarget = decodeComposerStorageScopeKey(liveScopeKey)
 
-          if (!liveEntry) {
-            return true
+          if (!liveTarget) {
+            return
           }
 
-          const runtimeSessionId = runtimeIdByStoredSessionIdRef.current.get(sessionKey) ?? null
+          const liveEntry = getLatestQueuedPrompts(liveScopeKey).find(candidate => candidate.id === entry.id)
+
+          if (!liveEntry) {
+            return
+          }
+
+          const liveStoredSessionId = liveTarget.storedSessionId
 
           const accepted = await Promise.resolve(
             submitTextRef.current(liveEntry.text, {
               attachments: liveEntry.attachments,
+              composerStorageScope: liveScopeKey,
               fromQueue: true,
-              sessionId: runtimeSessionId,
-              storedSessionId: sessionKey
+              sessionId: null,
+              storedSessionId: liveStoredSessionId
             })
           )
 
           if (accepted === false) {
-            return false
+            failed = true
+
+            return
           }
 
-          drainFailuresRef.current.delete(liveEntry.id)
-          removeQueuedPrompt(sessionKey, liveEntry.id)
-          resetBrowseState(runtimeSessionId)
+          acceptedEntry = liveEntry
+        } catch {
+          failed = true
+        } finally {
+          const settledKey = finishComposerQueueDrain(drain) ?? sessionKey
 
-          return true
-        })
-        .then(accepted => {
-          if (!accepted) {
+          if (acceptedEntry) {
+            drainFailuresRef.current.delete(acceptedEntry.id)
+            removeQueuedPrompt(settledKey, acceptedEntry.id)
+            resetBrowseState(null)
+          } else if (failed) {
             onFail()
           }
-        })
-        .catch(onFail)
-        .finally(() => {
-          drainingSessionIdsRef.current.delete(sessionKey)
-        })
+        }
+      })()
     },
-    [runtimeIdByStoredSessionIdRef, scheduleRetry, t]
+    [scheduleRetry, t]
   )
 
   useEffect(() => {
@@ -160,16 +182,32 @@ export function useBackgroundQueueDrain({
     // equality then mis-classifies a busy or selected chat as idle/offscreen.
     const sessions = $sessions.get()
     const working = [...workingSessionIds]
+    const normalizedOwner = normalizeComposerStorageOwner(owner)
 
     for (const [sessionKey, entries] of Object.entries(queuedPromptsBySession)) {
-      const isSelected =
-        Boolean(selectedStoredSessionId) && idsShareLineage(sessionKey, selectedStoredSessionId!, sessions)
+      const target = decodeComposerStorageScopeKey(sessionKey)
 
-      const isBusy = working.some(workingId => idsShareLineage(sessionKey, workingId, sessions))
+      if (
+        !target ||
+        target.owner.connectionId !== normalizedOwner.connectionId ||
+        target.owner.profile !== normalizedOwner.profile
+      ) {
+        continue
+      }
+
+      const storedSessionId = target.storedSessionId
+
+      const isSelected =
+        storedSessionId === null
+          ? selectedStoredSessionId === null
+          : Boolean(selectedStoredSessionId) && idsShareLineage(storedSessionId, selectedStoredSessionId!, sessions)
+
+      const isBusy = Boolean(
+        storedSessionId && working.some(workingId => idsShareLineage(storedSessionId, workingId, sessions))
+      )
 
       if (
         isSelected ||
-        drainingSessionIdsRef.current.has(sessionKey) ||
         !shouldAutoDrain({
           isBusy,
           parked: Boolean(parkedQueueSessions[sessionKey]),
@@ -190,6 +228,7 @@ export function useBackgroundQueueDrain({
   }, [
     drainSessionQueue,
     enabled,
+    owner,
     parkedQueueSessions,
     queuedPromptsBySession,
     retryTick,

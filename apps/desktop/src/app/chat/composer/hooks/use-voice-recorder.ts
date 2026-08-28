@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
 import { notify, notifyError } from '@/store/notifications'
@@ -23,11 +23,18 @@ export function useVoiceRecorder({
   const { t } = useI18n()
   const voiceCopy = t.notifications.voice
   const { handle, level, recording } = useMicRecorder(voiceCopy)
+  const handleRef = useRef(handle)
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle')
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const startedAtRef = useRef(0)
   const intervalRef = useRef<number | null>(null)
   const timeoutRef = useRef<number | null>(null)
+  const recordingEpochRef = useRef(0)
+  const startingRef = useRef(false)
+
+  useLayoutEffect(() => {
+    handleRef.current = handle
+  }, [handle])
 
   const clearTimers = () => {
     if (intervalRef.current) {
@@ -41,11 +48,25 @@ export function useVoiceRecorder({
     }
   }
 
-  useEffect(() => () => clearTimers(), [])
+  useEffect(
+    () => () => {
+      recordingEpochRef.current += 1
+      startingRef.current = false
+      clearTimers()
+      handleRef.current.cancel()
+    },
+    [] // recorder handle methods close over stable refs; cleanup must run once
+  )
 
   const stop = async () => {
+    const recordingEpoch = recordingEpochRef.current
+
     clearTimers()
     const result = await handle.stop()
+
+    if (recordingEpochRef.current !== recordingEpoch) {
+      return
+    }
 
     if (!result) {
       setVoiceStatus('idle')
@@ -64,28 +85,52 @@ export function useVoiceRecorder({
     try {
       const transcript = (await onTranscribeAudio(result.audio)).trim()
 
+      if (recordingEpochRef.current !== recordingEpoch) {
+        return
+      }
+
       if (!transcript) {
         notify({ kind: 'warning', title: voiceCopy.noSpeechDetected, message: voiceCopy.tryRecordingAgain })
       } else {
         onTranscript(transcript)
       }
     } catch (error) {
-      notifyError(error, voiceCopy.transcriptionFailed)
+      if (recordingEpochRef.current === recordingEpoch) {
+        notifyError(error, voiceCopy.transcriptionFailed)
+      }
     } finally {
-      setVoiceStatus('idle')
-      focusInput()
+      if (recordingEpochRef.current === recordingEpoch) {
+        setVoiceStatus('idle')
+        focusInput()
+      }
     }
   }
 
   const start = async () => {
+    if (startingRef.current || recording || voiceStatus !== 'idle') {
+      return
+    }
+
     if (!onTranscribeAudio) {
       notify({ kind: 'warning', title: voiceCopy.unavailable, message: voiceCopy.transcriptionUnavailable })
 
       return
     }
 
+    const recordingEpoch = recordingEpochRef.current + 1
+
+    recordingEpochRef.current = recordingEpoch
+    startingRef.current = true
+
     try {
       await handle.start({ onError: error => notifyError(error, voiceCopy.recordingFailed) })
+
+      if (recordingEpochRef.current !== recordingEpoch) {
+        handle.cancel()
+
+        return
+      }
+
       startedAtRef.current = Date.now()
       setElapsedSeconds(0)
       setVoiceStatus('recording')
@@ -93,13 +138,30 @@ export function useVoiceRecorder({
       const cap = Math.max(1, Math.min(Math.trunc(maxRecordingSeconds), 600))
       timeoutRef.current = window.setTimeout(() => void stop(), cap * 1000)
     } catch (error) {
-      setVoiceStatus('idle')
-      notifyError(error, voiceCopy.recordingFailed)
+      if (recordingEpochRef.current === recordingEpoch) {
+        setVoiceStatus('idle')
+        notifyError(error, voiceCopy.recordingFailed)
+      }
+    } finally {
+      if (recordingEpochRef.current === recordingEpoch) {
+        startingRef.current = false
+      }
     }
   }
 
+  const cancel = () => {
+    recordingEpochRef.current += 1
+    startingRef.current = false
+    clearTimers()
+    handle.cancel()
+    setElapsedSeconds(0)
+    setVoiceStatus('idle')
+  }
+
   const dictate = () => {
-    if (recording) {
+    if (startingRef.current) {
+      cancel()
+    } else if (recording) {
       void stop()
     } else if (voiceStatus === 'idle') {
       void start()
@@ -112,5 +174,5 @@ export function useVoiceRecorder({
     status: voiceStatus
   }
 
-  return { dictate, voiceActivityState, voiceStatus }
+  return { cancel, dictate, voiceActivityState, voiceStatus }
 }

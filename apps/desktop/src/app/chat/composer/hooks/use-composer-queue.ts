@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { type RefObject, useCallback, useEffect, useRef, useState } from 'react'
+import { type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
@@ -10,6 +10,7 @@ import {
   $parkedQueueSessions,
   $queuedPromptsBySession,
   enqueueQueuedPrompt,
+  getLatestQueuedPrompts,
   getQueuedPrompts,
   isSteerableEntry,
   MAX_AUTO_DRAIN_ATTEMPTS,
@@ -21,6 +22,13 @@ import {
   unparkQueuedPrompts,
   updateQueuedPrompt
 } from '@/store/composer-queue'
+import {
+  beginComposerQueueDrain,
+  finishComposerQueueDrain,
+  isComposerQueueDrainExcluded
+} from '@/store/composer-queue-drain'
+import { migrateComposerStorageScope } from '@/store/composer-storage-migration'
+import { decodeComposerStorageScopeKey, resolveComposerStorageScopeKey } from '@/store/composer-storage-scope'
 import { notify } from '@/store/notifications'
 
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
@@ -28,6 +36,7 @@ import { useComposerScope } from '../scope'
 import type { ChatBarProps } from '../types'
 
 interface UseComposerQueueArgs {
+  actionsDisabled: boolean
   activeQueueSessionKey: string | null
   attachments: ComposerAttachment[]
   busy: boolean
@@ -53,6 +62,7 @@ interface UseComposerQueueArgs {
  * without a back-reference. Behaviour-identical to the inline original.
  */
 export function useComposerQueue({
+  actionsDisabled,
   activeQueueSessionKey,
   attachments,
   busy,
@@ -82,7 +92,10 @@ export function useComposerQueue({
   const queueParked = Boolean(activeQueueSessionKey && parkedSessions[activeQueueSessionKey])
 
   const [queueEdit, setQueueEdit] = useState<QueueEditState | null>(null)
-  queueEditRef.current = queueEdit
+
+  useLayoutEffect(() => {
+    queueEditRef.current = queueEdit
+  }, [queueEdit, queueEditRef])
 
   const setQueueEditSnapshot = useCallback(
     (next: QueueEditState | null) => {
@@ -95,11 +108,16 @@ export function useComposerQueue({
   const editingQueuedPrompt = queueEdit ? (queuedPrompts.find(entry => entry.id === queueEdit.entryId) ?? null) : null
 
   const prevQueueKeyRef = useRef(activeQueueSessionKey)
-  const drainingQueueRef = useRef(false)
   const drainFailuresRef = useRef(new Map<string, number>())
+  const [autoDrainRetryEpoch, setAutoDrainRetryEpoch] = useState(0)
 
   const beginQueuedEdit = (entry: QueuedPromptEntry) => {
-    if (!activeQueueSessionKey || queueEdit) {
+    if (
+      actionsDisabled ||
+      !activeQueueSessionKey ||
+      queueEdit ||
+      isComposerQueueDrainExcluded(activeQueueSessionKey, entry.id)
+    ) {
       return
     }
 
@@ -120,7 +138,7 @@ export function useComposerQueue({
   // saving the in-progress edit on each step. Stepping newer past the last
   // entry exits edit mode and restores the pre-edit draft.
   const stepQueuedEdit = (direction: -1 | 1) => {
-    if (!queueEdit) {
+    if (actionsDisabled || !queueEdit) {
       return false
     }
 
@@ -153,7 +171,7 @@ export function useComposerQueue({
   }
 
   const exitQueuedEdit = (action: 'cancel' | 'save'): boolean => {
-    if (!queueEdit) {
+    if (actionsDisabled || !queueEdit) {
       return false
     }
 
@@ -181,7 +199,7 @@ export function useComposerQueue({
   const queueCurrentDraft = useCallback(() => {
     const text = draftRef.current
 
-    if (!activeQueueSessionKey || (!text.trim() && attachments.length === 0)) {
+    if (actionsDisabled || !activeQueueSessionKey || (!text.trim() && attachments.length === 0)) {
       return false
     }
 
@@ -194,13 +212,13 @@ export function useComposerQueue({
     triggerHaptic('selection')
 
     return true
-  }, [activeQueueSessionKey, attachments, clearDraft, draftRef, scope.attachments])
+  }, [actionsDisabled, activeQueueSessionKey, attachments, clearDraft, draftRef, scope.attachments])
 
   // All queue drain paths share one lock + send-then-remove sequence.
   // `pickEntry` lets each caller choose head, by-id, or skip-edited.
   const runDrain = useCallback(
     async (pickEntry: (entries: QueuedPromptEntry[]) => QueuedPromptEntry | undefined): Promise<boolean> => {
-      if (drainingQueueRef.current || !activeQueueSessionKey) {
+      if (actionsDisabled || !activeQueueSessionKey) {
         return false
       }
 
@@ -212,16 +230,36 @@ export function useComposerQueue({
         return false
       }
 
-      drainingQueueRef.current = true
+      const drain = beginComposerQueueDrain(drainQueueSessionKey, entry.id)
+
+      if (!drain) {
+        return false
+      }
+
+      const liveQueueSessionKey = resolveComposerStorageScopeKey(drainQueueSessionKey)
+      const liveTarget = decodeComposerStorageScopeKey(liveQueueSessionKey)
+      const liveEntry = getLatestQueuedPrompts(liveQueueSessionKey).find(candidate => candidate.id === entry.id)
+
+      if (!liveTarget || liveTarget.format !== 'canonical' || !liveEntry) {
+        finishComposerQueueDrain(drain)
+
+        return false
+      }
+
+      let drainFinished = false
 
       try {
         const accepted = await Promise.resolve(
-          onSubmit(entry.text, {
-            attachments: entry.attachments,
-            ...(entry.displayText ? { displayText: entry.displayText } : {}),
+          onSubmit(liveEntry.text, {
+            attachments: liveEntry.attachments,
+            composerStorageScope: liveQueueSessionKey,
+            ...(liveEntry.displayText ? { displayText: liveEntry.displayText } : {}),
             fromQueue: true,
-            sessionId: drainRuntimeSessionId,
-            storedSessionId: drainQueueSessionKey
+            // An alias means the captured visible runtime belongs to the
+            // retired identity. Force submit to resolve the live durable target
+            // instead of pairing that stale runtime with the migrated entry.
+            sessionId: liveQueueSessionKey === drainQueueSessionKey ? drainRuntimeSessionId : null,
+            storedSessionId: liveTarget.storedSessionId
           })
         )
 
@@ -229,21 +267,22 @@ export function useComposerQueue({
           return false
         }
 
-        drainFailuresRef.current.delete(entry.id)
-        removeQueuedPrompt(drainQueueSessionKey, entry.id)
+        const settledQueueSessionKey = finishComposerQueueDrain(drain) ?? drainQueueSessionKey
+
+        drainFinished = true
+
+        drainFailuresRef.current.delete(liveEntry.id)
+        removeQueuedPrompt(settledQueueSessionKey, liveEntry.id)
         resetBrowseState(drainRuntimeSessionId)
-        // A successful drain means the queue is flowing again — lift any park
-        // so the remaining entries follow. Manual drains (Enter on an empty
-        // composer, the per-row send arrow) are exactly the resume gestures a
-        // parked queue waits for; the auto path only reaches here unparked.
-        unparkQueuedPrompts(drainQueueSessionKey)
 
         return true
       } finally {
-        drainingQueueRef.current = false
+        if (!drainFinished) {
+          finishComposerQueueDrain(drain)
+        }
       }
     },
-    [activeQueueSessionKey, onSubmit, sessionId]
+    [actionsDisabled, activeQueueSessionKey, onSubmit, sessionId]
   )
 
   const pickDrainHead = useCallback(
@@ -255,11 +294,17 @@ export function useComposerQueue({
     [queueEditRef] // reads the edit id off a ref so the lock-holder always sees the latest
   )
 
-  const drainNextQueued = useCallback(() => runDrain(pickDrainHead), [pickDrainHead, runDrain])
+  const drainNextQueued = useCallback(() => {
+    if (activeQueueSessionKey) {
+      unparkQueuedPrompts(activeQueueSessionKey)
+    }
+
+    return runDrain(pickDrainHead)
+  }, [activeQueueSessionKey, pickDrainHead, runDrain])
 
   const sendQueuedNow = useCallback(
     (id: string) => {
-      if (!activeQueueSessionKey || id === queueEdit?.entryId) {
+      if (actionsDisabled || !activeQueueSessionKey || id === queueEdit?.entryId) {
         return false
       }
 
@@ -280,10 +325,11 @@ export function useComposerQueue({
       // A manual send clears the auto-drain backoff so a stuck entry the user
       // taps gets a fresh attempt (and re-enables auto-retry on success).
       drainFailuresRef.current.delete(id)
+      unparkQueuedPrompts(activeQueueSessionKey)
 
       return runDrain(entries => entries.find(e => e.id === id))
     },
-    [activeQueueSessionKey, busy, onCancel, queueEdit, runDrain]
+    [actionsDisabled, activeQueueSessionKey, busy, onCancel, queueEdit, runDrain]
   )
 
   // Deliver a queued entry as a mid-turn redirect — the queue-panel sibling of
@@ -294,7 +340,7 @@ export function useComposerQueue({
   // busy — idle has no turn to redirect, and `sendQueuedNow` already covers it.
   const steerQueuedNow = useCallback(
     async (id: string): Promise<boolean> => {
-      if (!onSteer || !busy || !activeQueueSessionKey || id === queueEditRef.current?.entryId) {
+      if (actionsDisabled || !onSteer || !busy || !activeQueueSessionKey || id === queueEditRef.current?.entryId) {
         return false
       }
 
@@ -304,26 +350,53 @@ export function useComposerQueue({
         return false
       }
 
-      triggerHaptic('submit')
+      const steerScopeKey = activeQueueSessionKey
+      const drain = beginComposerQueueDrain(steerScopeKey, entry.id)
 
-      const accepted = await Promise.resolve(onSteer(entry.text))
-
-      // Rejected (turn already settling, gateway said no): leave the entry
-      // queued exactly where it was — the settle drain picks it up, so the
-      // words are never lost. Only a delivered redirect consumes the entry.
-      if (!accepted) {
+      if (!drain) {
         return false
       }
 
-      drainFailuresRef.current.delete(id)
-      removeQueuedPrompt(activeQueueSessionKey, id)
-      // A steer is the same "keep it moving" intent as a manual send — a park
-      // from an earlier Stop must not hold back what's left of the queue.
-      unparkQueuedPrompts(activeQueueSessionKey)
+      const liveEntry = getLatestQueuedPrompts(steerScopeKey).find(candidate => candidate.id === entry.id)
 
-      return true
+      if (!liveEntry || !isSteerableEntry(liveEntry)) {
+        finishComposerQueueDrain(drain)
+
+        return false
+      }
+
+      let drainFinished = false
+
+      triggerHaptic('submit')
+      // This click is the manual resume gesture. Lift an older park now; a Stop
+      // pressed while the redirect is pending establishes a newer park that
+      // settlement must not clear.
+      unparkQueuedPrompts(steerScopeKey)
+
+      try {
+        const accepted = await Promise.resolve(onSteer(liveEntry.text))
+
+        // Rejected (turn already settling, gateway said no): leave the entry
+        // queued exactly where it was — the settle drain picks it up, so the
+        // words are never lost. Only a delivered redirect consumes the entry.
+        if (!accepted) {
+          return false
+        }
+
+        const settledScopeKey = finishComposerQueueDrain(drain) ?? steerScopeKey
+
+        drainFinished = true
+        drainFailuresRef.current.delete(liveEntry.id)
+        removeQueuedPrompt(settledScopeKey, liveEntry.id)
+
+        return true
+      } finally {
+        if (!drainFinished) {
+          finishComposerQueueDrain(drain)
+        }
+      }
     },
-    [activeQueueSessionKey, busy, onSteer, queueEditRef]
+    [actionsDisabled, activeQueueSessionKey, busy, onSteer, queueEditRef]
   )
 
   // Edge-independent auto-drain: send the head whenever the session is idle and
@@ -331,13 +404,17 @@ export function useComposerQueue({
   // a stale-session 404) can't strand the entry permanently nor spin-loop. The
   // drain lock serializes sends; a remount/reconnect resets the failure counts.
   const autoDrainNext = useCallback(() => {
-    if (busy || queueParked || drainingQueueRef.current || !activeQueueSessionKey) {
+    if (actionsDisabled || busy || queueParked || !activeQueueSessionKey) {
       return
     }
 
     const entry = pickDrainHead(queuedPrompts)
 
-    if (!entry || (drainFailuresRef.current.get(entry.id) ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS) {
+    if (
+      !entry ||
+      isComposerQueueDrainExcluded(activeQueueSessionKey, entry.id) ||
+      (drainFailuresRef.current.get(entry.id) ?? 0) >= MAX_AUTO_DRAIN_ATTEMPTS
+    ) {
       return
     }
 
@@ -359,10 +436,14 @@ export function useComposerQueue({
       .then(sent => {
         if (!sent) {
           onFail()
+          setAutoDrainRetryEpoch(epoch => epoch + 1)
         }
       })
-      .catch(onFail)
-  }, [activeQueueSessionKey, busy, pickDrainHead, queueParked, queuedPrompts, runDrain, t])
+      .catch(() => {
+        onFail()
+        setAutoDrainRetryEpoch(epoch => epoch + 1)
+      })
+  }, [actionsDisabled, activeQueueSessionKey, busy, pickDrainHead, queueParked, queuedPrompts, runDrain, t])
 
   // Re-key on a runtime session-id change. A stable stored id (queueSessionKey)
   // never churns, so a change there is a real session switch and must NOT
@@ -373,11 +454,15 @@ export function useComposerQueue({
     const prev = prevQueueKeyRef.current
     prevQueueKeyRef.current = activeQueueSessionKey
 
-    if (queueSessionKey || !prev || !activeQueueSessionKey || prev === activeQueueSessionKey) {
+    if (!prev || !activeQueueSessionKey || prev === activeQueueSessionKey) {
       return
     }
 
-    migrateQueuedPrompts(prev, activeQueueSessionKey)
+    if (queueSessionKey === undefined) {
+      if (!migrateComposerStorageScope(prev, activeQueueSessionKey)) {
+        migrateQueuedPrompts(prev, activeQueueSessionKey)
+      }
+    }
   }, [activeQueueSessionKey, queueSessionKey])
 
   // Queued turns flow whenever the session is idle — on the busy→false settle
@@ -388,7 +473,7 @@ export function useComposerQueue({
     if (shouldAutoDrain({ isBusy: busy, parked: queueParked, queueLength: queuedPrompts.length })) {
       autoDrainNext()
     }
-  }, [autoDrainNext, busy, queueParked, queuedPrompts.length])
+  }, [autoDrainNext, autoDrainRetryEpoch, busy, queueParked, queuedPrompts.length])
 
   // Queue-edit cleanup: on session swap the scope effect already stashed the
   // edit snapshot; only restore into the composer when still on the same scope.

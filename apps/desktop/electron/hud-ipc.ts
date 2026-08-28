@@ -6,10 +6,17 @@ import { type BrowserWindow, ipcMain } from 'electron'
 
 import { normalizeHudResizeBounds } from './hud-geometry'
 import { hudWindowingView, resolveHudWindowing } from './hud-windowing'
+import { normalizeSessionWindowOwnerRoute } from './session-windows'
 import { hudFrostFor, type TranslucencyState } from './translucency'
 
 function hudWindowing() {
   return resolveHudWindowing(process.platform, process.env, process.argv)
+}
+
+export interface HudSessionState {
+  newChatGeneration: null | number | string
+  ownerRoute: null | ReturnType<typeof normalizeSessionWindowOwnerRoute>
+  sessionId: null | string
 }
 
 export interface HudIpcDeps {
@@ -17,10 +24,15 @@ export interface HudIpcDeps {
   /** Main's authoritative translucency state (Settings → Appearance). */
   getTranslucencyState: () => TranslucencyState
   getHudWindow: () => BrowserWindow | null
-  openHudWindow: (sessionId: null | string, profile: null | string) => void
+  openHudWindow: (
+    sessionId: null | string,
+    ownerRoute: ReturnType<typeof normalizeSessionWindowOwnerRoute>,
+    profile: null | string,
+    newChatGeneration: null | string
+  ) => void
   closeHudWindow: () => void
   resetHudLayout: () => boolean
-  setHudSessionId: (sessionId: null | string) => void
+  setHudSessionState: (state: HudSessionState) => void
 }
 
 export function registerHudIpc({
@@ -30,7 +42,7 @@ export function registerHudIpc({
   openHudWindow,
   closeHudWindow,
   resetHudLayout,
-  setHudSessionId
+  setHudSessionState
 }: HudIpcDeps) {
   // The renderer needs this before first paint so X11 never installs the
   // Chromium drag region that steals modifier-drag gestures from the WM.
@@ -134,7 +146,11 @@ export function registerHudIpc({
   ipcMain.handle('hermes:hud:open', async (_event, request) => {
     openHudWindow(
       typeof request?.sessionId === 'string' ? request.sessionId : null,
-      typeof request?.profile === 'string' ? request.profile : null
+      normalizeSessionWindowOwnerRoute(request?.ownerRoute),
+      typeof request?.profile === 'string' ? request.profile : null,
+      typeof request?.newChatGeneration === 'string' || typeof request?.newChatGeneration === 'number'
+        ? String(request.newChatGeneration)
+        : null
     )
 
     return { ok: true }
@@ -253,13 +269,22 @@ export function registerHudIpc({
     return { ok: resetHudLayout() }
   })
 
-  // The HUD renderer reporting which session it is on, so the close broadcast
-  // can hand it back to the app window (see hudSessionId).
-  ipcMain.on('hermes:hud:session', (event, sessionId) => {
+  // The HUD renderer reports its exact chat identity. Main outlives that
+  // renderer, so this latch is the authority used by the close broadcast.
+  ipcMain.on('hermes:hud:session', (event, state) => {
     const hudWindow = getHudWindow()
 
     if (hudWindow && !hudWindow.isDestroyed() && event.sender === hudWindow.webContents) {
-      setHudSessionId(typeof sessionId === 'string' && sessionId ? sessionId : null)
+      const sessionId = typeof state?.sessionId === 'string' && state.sessionId ? state.sessionId : null
+      const ownerRoute = normalizeSessionWindowOwnerRoute(state?.ownerRoute)
+
+      const newChatGeneration =
+        sessionId === null &&
+        (typeof state?.newChatGeneration === 'string' || typeof state?.newChatGeneration === 'number')
+          ? state.newChatGeneration
+          : null
+
+      setHudSessionState({ newChatGeneration, ownerRoute, sessionId })
     }
   })
 

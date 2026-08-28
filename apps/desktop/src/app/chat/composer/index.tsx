@@ -1,6 +1,15 @@
 import { ComposerPrimitive } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import { type ClipboardEvent, type FormEvent, type KeyboardEvent, useCallback, useEffect, useMemo, useRef } from 'react'
+import {
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef
+} from 'react'
 
 import { useHudComposerDrag } from '@/app/hud/composer-drag'
 import { composerFill, composerFloatingStrip, composerSurfaceGlass } from '@/components/chat/composer-dock'
@@ -41,6 +50,7 @@ import { COMPOSER_DROP_ACTIVE_CLASS, COMPOSER_DROP_FADE_CLASS } from './drop-aff
 import { markActiveComposer, onComposerAttachImagesRequest } from './focus'
 import { HelpHint } from './help-hint'
 import { useAtCompletions } from './hooks/use-at-completions'
+import { useCommittedActionScope } from './hooks/use-committed-action-scope'
 import { useComposerBranch } from './hooks/use-composer-branch'
 import { useComposerDraft } from './hooks/use-composer-draft'
 import { useComposerDrop } from './hooks/use-composer-drop'
@@ -70,7 +80,7 @@ import {
   normalizeComposerEditorDom,
   RICH_INPUT_SLOT
 } from './rich-editor'
-import { useComposerScope } from './scope'
+import { useComposerScope, useComposerSurfaceId } from './scope'
 import { ComposerStatusStack } from './status-stack'
 import { CodingStatusRow } from './status-stack/coding-row'
 import { SuggestionPills } from './suggestion-pills'
@@ -83,15 +93,20 @@ import { chipTypedUrlOnSpace, linkifyUrls } from './url-refs'
 import { VoiceActivity, VoicePlaybackActivity } from './voice-activity'
 
 export function ChatBar({
+  actionsDisabled = false,
   busy,
   cwd,
   disabled,
   focusKey,
   gateway,
+  identityScopeKey,
+  legacyStorageScopeKeys,
   maxRecordingSeconds = 120,
   queueSessionKey,
   sessionId,
   state,
+  storageMigration,
+  storageScopeKey,
   onCancel,
   onAddUrl,
   onAttachDroppedItems,
@@ -104,7 +119,8 @@ export function ChatBar({
   onRemoveAttachment,
   onSteer,
   onSubmit: onSubmitProp,
-  onTranscribeAudio
+  onTranscribeAudio,
+  voiceOwnerRoute
 }: ChatBarProps) {
   const hudMode = useStore($hudMode)
   const hudWindowing = window.hermesDesktop?.hud?.windowing
@@ -120,12 +136,25 @@ export function ChatBar({
   // end control. Populated after useComposerVoice below (the submit wrapper
   // is created first); render-time assignment keeps the ref current.
   const voiceStopRef = useRef<{ active: boolean; end: () => void }>({ active: false, end: () => {} })
+  const submitScopeKey = queueSessionKey === undefined ? (sessionId ?? null) : queueSessionKey
+  const activeQueueSessionKey = storageScopeKey === undefined ? submitScopeKey : storageScopeKey
+  const actionScopeKey = identityScopeKey ?? activeQueueSessionKey
+  const submitActionIsCurrent = useCommittedActionScope(actionScopeKey, actionsDisabled)
+  const actionsDisabledRef = useRef(actionsDisabled)
+
+  useLayoutEffect(() => {
+    actionsDisabledRef.current = actionsDisabled
+  }, [actionsDisabled])
 
   // Every send (typed, queued, voice) passes through the contributed
   // middleware chain first — rewrite / pass-through / cancel. Empty chain =
   // exact pass-through, so surfaces without contributions are byte-identical.
   const onSubmit = useCallback<ChatBarProps['onSubmit']>(
     async (value, options) => {
+      if (!submitActionIsCurrent()) {
+        return false
+      }
+
       // Bare stop phrase typed while the voice conversation is live: end the
       // conversation (mic off, pill dismissed) instead of sending "stop" to
       // the agent. Spoken transcripts are already stop-checked inside
@@ -143,18 +172,25 @@ export function ChatBar({
 
       const draft = await runComposerMiddleware({ text: value, attachments: options?.attachments })
 
-      if (!draft) {
+      if (!draft || !submitActionIsCurrent()) {
         return false
       }
 
-      return onSubmitProp(draft.text, { ...options, attachments: draft.attachments })
+      return onSubmitProp(draft.text, {
+        ...options,
+        attachments: draft.attachments,
+        composerScope: options?.composerScope ?? submitScopeKey,
+        sessionId: options?.sessionId ?? sessionId ?? null,
+        storedSessionId: options?.storedSessionId ?? submitScopeKey
+      })
     },
-    [onSubmitProp]
+    [onSubmitProp, sessionId, submitActionIsCurrent, submitScopeKey]
   )
 
   // Which live composer this instance IS (main | tile) — its attachment set,
   // focus-bus key, and awaiting-input edge. Main scope = the legacy globals.
   const scope = useComposerScope()
+  const composerSurfaceId = useComposerSurfaceId()
   const attachments = useStore(scope.attachments.$attachments)
   const compacting = useStore(useMemo(() => sessionCompacting(sessionId ?? null), [sessionId]))
   const scrolledUp = useStore($threadScrolledUp)
@@ -168,7 +204,6 @@ export function ChatBar({
   // busy submit routes text to the queue instead of a steer (which would sit
   // undelivered behind the blocked tool batch). Drives the button affordance.
   const blockingPrompt = useStore(useMemo(() => sessionBlockingPrompt(sessionId ?? null), [sessionId]))
-  const activeQueueSessionKey = queueSessionKey || sessionId || null
 
   // Status items (subagents, background processes) are keyed by the RUNTIME
   // session id — gateway events and process.list both speak that id. Only the
@@ -216,6 +251,7 @@ export function ChatBar({
   const gatewayState = useStore($gatewayState)
   const reconnecting = gatewayState === 'closed' || gatewayState === 'error'
   const inputDisabled = disabled && !reconnecting
+  const actionDisabled = disabled || actionsDisabled
 
   // The draft engine — detached source of truth (DOM + draftRef + edge
   // selectors); typing never re-renders the chrome. ChatBar owns `queueEditRef`
@@ -233,11 +269,19 @@ export function ChatBar({
     isSteerableText,
     loadIntoComposer,
     requestMainFocus,
-    sessionIdRef,
     setComposerText,
     stashAt,
     syncDraftFromEditor
-  } = useComposerDraft({ activeQueueSessionKey, focusKey, inputDisabled, queueEditRef, sessionId })
+  } = useComposerDraft({
+    actionsDisabled,
+    activeQueueSessionKey,
+    focusKey,
+    inputDisabled,
+    legacyStorageScopeKeys,
+    queueEditRef,
+    sessionId,
+    storageMigration
+  })
 
   // Undo/redo. The rich editor bypasses Chromium's editing pipeline for speed,
   // which also bypasses its undo stack — so we own the stack and every edit
@@ -255,8 +299,8 @@ export function ChatBar({
       return undefined
     }
 
-    return onComposerAttachImagesRequest(({ blobs, target }) => {
-      if (target !== scope.target) {
+    const handleAttachImages = ({ blobs, target }: { blobs: Blob[]; target: string }) => {
+      if (actionsDisabledRef.current || target !== scope.target) {
         return
       }
 
@@ -265,8 +309,12 @@ export function ChatBar({
       for (const blob of blobs) {
         void onAttachImageBlob(blob)
       }
-    })
-  }, [onAttachImageBlob, scope.target])
+    }
+
+    return composerSurfaceId
+      ? onComposerAttachImagesRequest({ surfaceId: composerSurfaceId, target: scope.target }, handleAttachImages)
+      : onComposerAttachImagesRequest(handleAttachImages)
+  }, [composerSurfaceId, onAttachImageBlob, scope.target])
 
   // Prior history belongs to the draft that just left — undoing into another
   // conversation's text is worse than having none.
@@ -277,8 +325,10 @@ export function ChatBar({
   // "Add URL" dialog — open/value state, autofocus, and submit (host onAddUrl or
   // an @url: directive into the draft).
   const { openUrlDialog, setUrlOpen, setUrlValue, submitUrl, urlInputRef, urlOpen, urlValue } = useComposerUrlDialog({
+    disabled: actionsDisabled,
     insertText,
-    onAddUrl
+    onAddUrl,
+    scopeKey: actionScopeKey
   })
 
   // The queue engine — queued turns, in-place editing, the shared drain lock,
@@ -296,6 +346,7 @@ export function ChatBar({
     steerQueuedNow,
     stepQueuedEdit
   } = useComposerQueue({
+    actionsDisabled,
     activeQueueSessionKey,
     attachments,
     busy,
@@ -311,7 +362,7 @@ export function ChatBar({
     sessionId
   })
 
-  const statusStackVisible = queuedPrompts.length > 0 || statusPresent
+  const statusStackVisible = !actionsDisabled && (queuedPrompts.length > 0 || statusPresent)
 
   // Halt vs. reach-the-queue: every interrupt lands on onCancel, but only the
   // gestures that MEAN "stop working" (Stop button, Esc) go through this
@@ -322,10 +373,14 @@ export function ChatBar({
   // busy) call the raw onCancel and keep draining on settle. Parked entries
   // stay in the panel until resumed, sent, edited, or deleted.
   const haltRun = useCallback(() => {
+    if (actionsDisabled) {
+      return
+    }
+
     parkQueuedPrompts(activeQueueSessionKeyRef.current)
 
     return onCancel()
-  }, [activeQueueSessionKeyRef, onCancel])
+  }, [actionsDisabled, activeQueueSessionKeyRef, onCancel])
 
   const { compactPill, foldVoice, minimal, stacked } = useComposerMetrics({
     composerDockRef,
@@ -336,7 +391,7 @@ export function ChatBar({
   })
 
   const hasComposerPayload = hasText || attachments.length > 0
-  const canSubmit = busy || hasComposerPayload
+  const canSubmit = !actionsDisabled && (busy || hasComposerPayload)
 
   // Steer only makes sense mid-turn, text-only (the gateway can't carry images
   // into a tool result) and never for a slash command (those execute inline).
@@ -355,6 +410,7 @@ export function ChatBar({
   // The submit engine — the orchestration seam where draft + queue meet. Owns
   // the submit decision tree, the send-with-restore primitive, and steer.
   const { queueDraft, steerDraft, submitDraft } = useComposerSubmit({
+    actionsDisabled,
     activeQueueSessionKey,
     activeQueueSessionKeyRef,
     attachments,
@@ -379,7 +435,8 @@ export function ChatBar({
     queuedPrompts,
     sessionId,
     setComposerText,
-    stashAt
+    stashAt,
+    submitScopeKey
   })
 
   // Resting / reconnecting / starting placeholder text, re-rolled only on a real
@@ -405,7 +462,18 @@ export function ChatBar({
     triggerItems,
     triggerKeyConsumedRef,
     triggerLoading
-  } = useComposerTrigger({ at, draftRef, editorRef, emoji, recordUndoPoint, requestMainFocus, setComposerText, slash })
+  } = useComposerTrigger({
+    actionsDisabled,
+    at,
+    draftRef,
+    editorRef,
+    emoji,
+    recordUndoPoint,
+    requestMainFocus,
+    scopeKey: actionScopeKey,
+    setComposerText,
+    slash
+  })
 
   // Pull the live contentEditable text into draftRef + the AUI composer state
   // (which drives `hasComposerPayload` → the send button). Shared by the input
@@ -490,7 +558,7 @@ export function ChatBar({
   const handlePaste = (event: ClipboardEvent<HTMLDivElement>) => {
     const imageBlobs = extractClipboardImageBlobs(event.clipboardData)
 
-    if (imageBlobs.length > 0 && onAttachImageBlob) {
+    if (!actionsDisabled && imageBlobs.length > 0 && onAttachImageBlob) {
       triggerHaptic('selection')
 
       for (const blob of imageBlobs) {
@@ -516,7 +584,7 @@ export function ChatBar({
       // arrives as an empty paste (no blobs, no text). Fall back to the main
       // process, which pulls the image straight off the Windows clipboard.
       // Silent so a genuinely-empty paste doesn't pop a "no image" warning.
-      if (onPasteClipboardImage) {
+      if (!actionsDisabled && onPasteClipboardImage) {
         triggerHaptic('selection')
         void onPasteClipboardImage({ silent: true })
       }
@@ -535,7 +603,7 @@ export function ChatBar({
     // `@url:` chip. Optimistic card first, resolve via gh in the background —
     // if gh can't answer (offline, unauthenticated, foreign repo) the card
     // swaps back to the plain URL ref so nothing is lost.
-    if (PR_COMMENT_URL_RE.test(pastedText) && onAttachPrCommentUrl?.(pastedText)) {
+    if (!actionsDisabled && PR_COMMENT_URL_RE.test(pastedText) && onAttachPrCommentUrl?.(pastedText)) {
       event.preventDefault()
 
       return
@@ -656,7 +724,7 @@ export function ChatBar({
     if ((event.metaKey || event.ctrlKey) && !event.altKey && event.shiftKey && event.key.toLowerCase() === 'k') {
       event.preventDefault()
 
-      if (!busy) {
+      if (!actionsDisabled && !busy) {
         void drainNextQueued()
       }
 
@@ -667,14 +735,14 @@ export function ChatBar({
     // Tab must not fall through to the browser — it would move focus out of
     // the composer mid-completion, which reads as the popover "eating" the
     // keypress. Swallow it; the refresh lands with the items.
-    if (trigger && triggerLoading && triggerItems.length === 0 && event.key === 'Tab') {
+    if (!actionsDisabled && trigger && triggerLoading && triggerItems.length === 0 && event.key === 'Tab') {
       event.preventDefault()
       triggerKeyConsumedRef.current = true
 
       return
     }
 
-    if (trigger && triggerItems.length > 0) {
+    if (!actionsDisabled && trigger && triggerItems.length > 0) {
       if (event.key === 'ArrowDown') {
         event.preventDefault()
         triggerKeyConsumedRef.current = true
@@ -740,6 +808,7 @@ export function ChatBar({
     // `/personality creative`. Space/Tab still commit what's typed as a single
     // directive chip; Enter falls through to submit (send it as-is).
     if (
+      !actionsDisabled &&
       trigger?.kind === '/' &&
       !triggerItems.length &&
       (event.key === ' ' || event.key === 'Tab') &&
@@ -757,7 +826,7 @@ export function ChatBar({
     // ArrowUp/ArrowDown navigate, in priority order: the queue (edit entries in
     // place) then sent-message history. The history ring is derived from live
     // session messages each press — single source of truth, no mirror.
-    if (event.key === 'ArrowUp') {
+    if (!actionsDisabled && event.key === 'ArrowUp') {
       const currentDraft = draftRef.current
 
       // Editing a queued turn → walk to the older entry.
@@ -798,7 +867,7 @@ export function ChatBar({
       return
     }
 
-    if (event.key === 'ArrowDown') {
+    if (!actionsDisabled && event.key === 'ArrowDown') {
       // Editing a queued turn → walk to the newer entry (past the newest exits).
       if (queueEdit) {
         event.preventDefault()
@@ -829,7 +898,7 @@ export function ChatBar({
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && !event.shiftKey) {
       event.preventDefault()
 
-      if (busy && !disabled) {
+      if (busy && !actionDisabled) {
         // As with plain Enter, source the just-typed content from the DOM so a
         // fast keypress cannot queue a stale draft.
         const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
@@ -857,7 +926,7 @@ export function ChatBar({
       const editorText = editorRef.current ? composerPlainText(editorRef.current) : draftRef.current
       const hasLivePayload = editorText.trim().length > 0 || attachments.length > 0
 
-      if (disabled) {
+      if (actionDisabled) {
         return
       }
 
@@ -892,7 +961,7 @@ export function ChatBar({
 
     if (event.key === 'Escape') {
       // Editing a queued turn → Esc cancels the edit, restoring the prior draft.
-      if (queueEdit) {
+      if (!actionsDisabled && queueEdit) {
         event.preventDefault()
         exitQueuedEdit('cancel')
 
@@ -902,7 +971,7 @@ export function ChatBar({
       // Otherwise Esc interrupts the running turn (Stop-button parity) — unless
       // the turn is parked waiting on the user, where Esc must not discard the
       // pending prompt. An explicit halt, so it parks the queue too.
-      if (busy && !awaitingInput) {
+      if (!actionsDisabled && busy && !awaitingInput) {
         event.preventDefault()
         triggerHaptic('cancel')
         void Promise.resolve(haltRun())
@@ -913,7 +982,7 @@ export function ChatBar({
   const handleEditorKeyUp = triggerKeyUpHandler(triggerKeyConsumedRef, refreshTrigger)
 
   const {
-    dragActive,
+    dragActive: dropDragActive,
     handleDragEnter,
     handleDragLeave,
     handleDragOver,
@@ -922,14 +991,16 @@ export function ChatBar({
     handleInputDrop
   } = useComposerDrop({ cwd, insertInlineRefs, onAttachDroppedItems, requestMainFocus })
 
+  const dragActive = !actionsDisabled && dropDragActive
+
   // Branch / worktree hand-offs (CodingStatusRow). Owns the worktree open +
   // branch-off/convert/list/switch actions; draft travels into the new session.
   const { handleBranchOff, handleConvertBranch, handleListBranches, handleSwitchBranch, openInWorktree } =
-    useComposerBranch({ clearDraft, cwd, draftRef })
+    useComposerBranch({ actionsDisabled, clearDraft, cwd, draftRef, sessionKey: actionScopeKey })
 
   // Global Esc-to-cancel when the chat (not the composer input) has focus.
   // Same explicit-halt semantics as the Stop button: park the queue.
-  useComposerEscCancel({ awaitingInput, busy, onCancel: haltRun, target: scope.target })
+  useComposerEscCancel({ awaitingInput, busy: actionsDisabled ? false : busy, onCancel: haltRun, target: scope.target })
 
   const {
     conversation,
@@ -943,7 +1014,7 @@ export function ChatBar({
   } = useComposerVoice({
     busy,
     clearDraft,
-    disabled,
+    disabled: actionDisabled,
     focusInput,
     insertText,
     maxRecordingSeconds,
@@ -951,14 +1022,17 @@ export function ChatBar({
     onInterrupt: haltRun,
     onSubmit,
     onTranscribeAudio,
+    ownerRoute: voiceOwnerRoute,
     sessionId,
+    submissionKey: actionScopeKey,
     target: scope.target
   })
 
-  // Keep the typed-stop interceptor (see onSubmit above) in sync with the
-  // live conversation state. Render-time ref assignment, same pattern as
-  // dispatchSubmitRef — no effect needed for a plain mirror.
-  voiceStopRef.current = { active: voiceConversationActive, end: endConversation }
+  // Publish only committed conversation state so an abandoned concurrent
+  // render cannot redirect typed Stop into another session's voice lifecycle.
+  useLayoutEffect(() => {
+    voiceStopRef.current = { active: voiceConversationActive, end: endConversation }
+  }, [endConversation, voiceConversationActive])
 
   const contextMenu = (
     <ContextMenu
@@ -989,7 +1063,7 @@ export function ChatBar({
         onToggleMute: conversation.toggleMute,
         status: conversation.status
       }}
-      disabled={disabled}
+      disabled={actionDisabled}
       foldVoice={foldVoice}
       hasComposerPayload={hasComposerPayload}
       minimal={minimal}
@@ -1051,9 +1125,9 @@ export function ChatBar({
           // hint would sit behind the preedit text the whole time (#75960).
           beginComposerComposition(event.currentTarget)
         }}
-        onDragOver={handleInputDragOver}
-        onDrop={handleInputDrop}
-        onFocus={() => markActiveComposer(scope.target)}
+        onDragOver={actionsDisabled ? undefined : handleInputDragOver}
+        onDrop={actionsDisabled ? undefined : handleInputDrop}
+        onFocus={() => markActiveComposer(scope.target, composerSurfaceId ?? undefined)}
         onInput={handleEditorInput}
         onKeyDown={handleEditorKeyDown}
         onKeyUp={handleEditorKeyUp}
@@ -1153,43 +1227,45 @@ export function ChatBar({
               5px transparent grab margin — so both strips carry the same inset
               and share one left edge with it. */}
           <div className={cn(composerFloatingStrip, 'px-[5px] pb-1.5 empty:hidden')}>
-            <ActionBadges sessionId={statusSessionId} />
-            <SuggestionPills sessionId={statusSessionId} />
+            {!actionsDisabled && <ActionBadges sessionId={statusSessionId} />}
+            {!actionsDisabled && <SuggestionPills sessionId={statusSessionId} />}
           </div>
           {/* Session-scoped status stack (todos, subagents, background tasks,
               queue). An in-flow dock child: the dock is bottom-anchored, so it
               grows upward over the thread and the dock's own measurement covers
               it. Collapses to nothing when every status is empty. */}
-          <ComposerStatusStack
-            queue={
-              activeQueueSessionKey && queuedPrompts.length > 0 ? (
-                <QueuePanel
-                  busy={busy}
-                  editingId={queueEdit?.entryId ?? null}
-                  entries={queuedPrompts}
-                  onDelete={id => {
-                    if (removeQueuedPrompt(activeQueueSessionKey, id) && queueEdit?.entryId === id) {
-                      exitQueuedEdit('cancel')
-                    }
-                  }}
-                  onEdit={beginQueuedEdit}
-                  onResume={() => {
-                    unparkQueuedPrompts(activeQueueSessionKey)
+          {!actionsDisabled && (
+            <ComposerStatusStack
+              queue={
+                activeQueueSessionKey && queuedPrompts.length > 0 ? (
+                  <QueuePanel
+                    busy={busy}
+                    editingId={queueEdit?.entryId ?? null}
+                    entries={queuedPrompts}
+                    onDelete={id => {
+                      if (removeQueuedPrompt(activeQueueSessionKey, id) && queueEdit?.entryId === id) {
+                        exitQueuedEdit('cancel')
+                      }
+                    }}
+                    onEdit={beginQueuedEdit}
+                    onResume={() => {
+                      unparkQueuedPrompts(activeQueueSessionKey)
 
-                    // Idle → kick the head immediately; busy → the settle drain
-                    // takes over now that the park is lifted.
-                    if (!busy) {
-                      void drainNextQueued()
-                    }
-                  }}
-                  onSendNow={id => void sendQueuedNow(id)}
-                  onSteerNow={id => void steerQueuedNow(id)}
-                  parked={queueParked}
-                />
-              ) : null
-            }
-            sessionId={statusSessionId}
-          />
+                      // Idle → kick the head immediately; busy → the settle drain
+                      // takes over now that the park is lifted.
+                      if (!busy) {
+                        void drainNextQueued()
+                      }
+                    }}
+                    onSendNow={id => void sendQueuedNow(id)}
+                    onSteerNow={id => void steerQueuedNow(id)}
+                    parked={queueParked}
+                  />
+                ) : null
+              }
+              sessionId={statusSessionId}
+            />
+          )}
           <ComposerPrimitive.Root
             className={cn(
               'group/composer relative w-full overflow-visible rounded-2xl',
@@ -1207,10 +1283,10 @@ export function ChatBar({
             data-slot="composer-root"
             data-status-stack={statusStackVisible ? '' : undefined}
             data-thread-scrolled-up={scrolledUp ? '' : undefined}
-            onDragEnter={handleDragEnter}
-            onDragLeave={handleDragLeave}
-            onDragOver={handleDragOver}
-            onDrop={handleDrop}
+            onDragEnter={actionsDisabled ? undefined : handleDragEnter}
+            onDragLeave={actionsDisabled ? undefined : handleDragLeave}
+            onDragOver={actionsDisabled ? undefined : handleDragOver}
+            onDrop={actionsDisabled ? undefined : handleDrop}
             onPointerDown={!hudMode && popoutAllowed ? onComposerGesturePointerDown : undefined}
             onPointerDownCapture={hudMode ? onHudDragPointerDown : undefined}
             onSubmit={e => {
@@ -1225,7 +1301,7 @@ export function ChatBar({
             ref={composerRef}
           >
             {isHelpHint && <HelpHint />}
-            {trigger && !argStageEmpty && (
+            {!actionsDisabled && trigger && !argStageEmpty && (
               <ComposerTriggerPopover
                 activeIndex={triggerActive}
                 items={triggerItems}
@@ -1281,18 +1357,20 @@ export function ChatBar({
                     composerSurfaceGlass
                   )}
                 />
-                <CodingStatusRow
-                  onBranchOff={handleBranchOff}
-                  onConvertBranch={handleConvertBranch}
-                  onListBranches={handleListBranches}
-                  // A tile's rail reviews ITS worktree: pin the pane's scope to
-                  // this surface's cwd. Main keeps the classic follow-the-
-                  // active-session scope (null).
-                  onOpen={() => toggleReview(scope.target === 'main' ? null : (cwd ?? null), scope.target)}
-                  onOpenWorktree={openInWorktree}
-                  onSwitchBranch={handleSwitchBranch}
-                  repoPath={cwd}
-                />
+                {!actionsDisabled && (
+                  <CodingStatusRow
+                    onBranchOff={handleBranchOff}
+                    onConvertBranch={handleConvertBranch}
+                    onListBranches={handleListBranches}
+                    // A tile's rail reviews ITS worktree: pin the pane's scope to
+                    // this surface's cwd. Main keeps the classic follow-the-
+                    // active-session scope (null).
+                    onOpen={() => toggleReview(scope.target === 'main' ? null : (cwd ?? null), scope.target)}
+                    onOpenWorktree={openInWorktree}
+                    onSwitchBranch={handleSwitchBranch}
+                    repoPath={cwd}
+                  />
+                )}
                 <div
                   className={cn(
                     'relative z-1 flex min-h-0 w-full flex-col gap-(--composer-row-gap) overflow-hidden rounded-[inherit] px-(--composer-surface-pad-x) py-(--composer-surface-pad-y) transition-opacity duration-200 ease-out',
@@ -1305,10 +1383,10 @@ export function ChatBar({
                   {/* Contribution seams: banners above, a row below, inline
                     additions beside the "+" menu and before the controls.
                     All four render nothing until something contributes. */}
-                  <ContribSlot area={COMPOSER_AREAS.top} />
+                  {!actionsDisabled && <ContribSlot area={COMPOSER_AREAS.top} />}
                   <VoiceActivity state={voiceActivityState} />
                   <VoicePlaybackActivity />
-                  {queueEdit && editingQueuedPrompt && (
+                  {!actionsDisabled && queueEdit && editingQueuedPrompt && (
                     <div className="flex items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--dt-composer-ring)_32%,transparent)] bg-accent/18 px-2 py-1">
                       <div className="min-w-0 text-[0.7rem] text-muted-foreground/88">
                         {t.composer.editingQueuedInComposer}
@@ -1342,16 +1420,16 @@ export function ChatBar({
                     )}
                   >
                     <div className="flex translate-y-[3px] items-start gap-(--composer-control-gap) self-start [grid-area:menu]">
-                      {contextMenu}
-                      <ContribSlot area={COMPOSER_AREAS.leading} />
+                      {!actionsDisabled && contextMenu}
+                      {!actionsDisabled && <ContribSlot area={COMPOSER_AREAS.leading} />}
                     </div>
                     <div className="min-w-0 [grid-area:input]">{input}</div>
                     <div className="flex min-w-0 items-center justify-end gap-(--composer-control-gap) [grid-area:controls]">
-                      <ContribSlot area={COMPOSER_AREAS.actions} />
+                      {!actionsDisabled && <ContribSlot area={COMPOSER_AREAS.actions} />}
                       {controls}
                     </div>
                   </div>
-                  <ContribSlot area={COMPOSER_AREAS.bottom} />
+                  {!actionsDisabled && <ContribSlot area={COMPOSER_AREAS.bottom} />}
                 </div>
               </div>
             </div>
@@ -1361,19 +1439,21 @@ export function ChatBar({
               the pop-out drag region. Same px as the strip above, so the two
               bracket the composer on one vertical line. */}
           <div className={cn(composerFloatingStrip, 'px-[5px] pt-1.5 empty:hidden')}>
-            <ContribSlot area={COMPOSER_AREAS.underside} />
+            {!actionsDisabled && <ContribSlot area={COMPOSER_AREAS.underside} />}
           </div>
         </div>
       </ComposerPrimitive.Unstable_TriggerPopoverRoot>
 
-      <UrlDialog
-        inputRef={urlInputRef}
-        onChange={setUrlValue}
-        onOpenChange={setUrlOpen}
-        onSubmit={submitUrl}
-        open={urlOpen}
-        value={urlValue}
-      />
+      {!actionsDisabled && (
+        <UrlDialog
+          inputRef={urlInputRef}
+          onChange={setUrlValue}
+          onOpenChange={setUrlOpen}
+          onSubmit={submitUrl}
+          open={urlOpen}
+          value={urlValue}
+        />
+      )}
     </>
   )
 }

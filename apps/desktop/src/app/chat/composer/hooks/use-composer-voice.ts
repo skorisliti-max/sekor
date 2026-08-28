@@ -1,26 +1,27 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
 import { chatMessageText, collectUnspokenTurnSpeech } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
 import { markAssistantIdSpoken, resolveSpokenReply } from '@/lib/spoken-reply'
+import type { VoiceOwnerRoute } from '@/lib/voice-client-direct'
 import { clearWakeIndicator, syncWakeIndicatorWithVoice } from '@/lib/wake-indicator'
 import { $voiceConversationStartRequest, takeVoiceConversationStart } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
-import { $gateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
 import { $autoSpeakReplies, $voiceStopPhrase, setAutoSpeakReplies } from '@/store/voice-prefs'
-import { resumeWakeAfterVoice } from '@/store/wake-word'
 
 import type { ComposerTarget } from '../focus'
 import { onComposerVoiceToggleRequest } from '../focus'
-import { useComposerScope } from '../scope'
+import { useComposerScope, useComposerSurfaceId } from '../scope'
 import type { ChatBarProps } from '../types'
 
 import { useAutoSpeakReplies } from './use-auto-speak-replies'
+import { useCommittedActionScope } from './use-committed-action-scope'
 import { useVoiceConversation } from './use-voice-conversation'
 import { useVoiceRecorder } from './use-voice-recorder'
+import { acquireWakeForVoice, releaseWakeForVoice } from './wake-voice-coordinator'
 
 interface UseComposerVoiceArgs {
   busy: boolean
@@ -34,10 +35,18 @@ interface UseComposerVoiceArgs {
   onInterrupt?: () => Promise<void> | void
   onSubmit: ChatBarProps['onSubmit']
   onTranscribeAudio: ChatBarProps['onTranscribeAudio']
+  /** Exact owner for tile voice I/O; omitted keeps the ambient legacy path. */
+  ownerRoute?: VoiceOwnerRoute
   sessionId: string | null | undefined
+  /** Durable identity for the route-scoped draft this callback belongs to. */
+  submissionKey: string | null
   /** This composer's focus-bus key — voice toggles targeting another
    *  composer (or the active one, when not us) are ignored. */
   target: ComposerTarget
+}
+
+export function canSubmitVoiceTurn({ busy, disabled }: Pick<UseComposerVoiceArgs, 'busy' | 'disabled'>): boolean {
+  return !busy && !disabled
 }
 
 /**
@@ -56,22 +65,78 @@ export function useComposerVoice({
   onInterrupt,
   onSubmit,
   onTranscribeAudio,
+  ownerRoute,
   sessionId,
+  submissionKey,
   target
 }: UseComposerVoiceArgs) {
   const { t } = useI18n()
   // A tile's composer speaks ITS transcript, not the primary chat's.
   const { $messages } = useComposerScope()
+  const surfaceId = useComposerSurfaceId()
   const [voiceConversationActive, setVoiceConversationActive] = useState(false)
   const ownsWakeIndicatorRef = useRef(false)
   const voiceStartRequest = useStore($voiceConversationStartRequest)
 
-  const { dictate, voiceActivityState, voiceStatus } = useVoiceRecorder({
+  // Voice transcription completes asynchronously. The composer intentionally
+  // stays mounted across route switches, so a callback created for A can finish
+  // after the same editor is showing B. Invalidate every callback generation on
+  // a durable draft-scope change and read all action dependencies live.
+  const voiceScopeIsCurrent = useCommittedActionScope(submissionKey, disabled)
+
+  const voiceActionStateRef = useRef({
+    busy,
+    clearDraft,
+    disabled,
     focusInput,
+    insertText,
+    onInterrupt,
+    onSubmit,
+    sessionId
+  })
+
+  useLayoutEffect(() => {
+    voiceActionStateRef.current = {
+      busy,
+      clearDraft,
+      disabled,
+      focusInput,
+      insertText,
+      onInterrupt,
+      onSubmit,
+      sessionId
+    }
+  }, [busy, clearDraft, disabled, focusInput, insertText, onInterrupt, onSubmit, sessionId])
+
+  const insertVoiceTranscript = (text: string) => {
+    if (voiceScopeIsCurrent()) {
+      voiceActionStateRef.current.insertText(text)
+    }
+  }
+
+  const focusAfterVoice = () => {
+    if (voiceScopeIsCurrent()) {
+      voiceActionStateRef.current.focusInput()
+    }
+  }
+
+  const {
+    cancel: cancelDictation,
+    dictate,
+    voiceActivityState,
+    voiceStatus
+  } = useVoiceRecorder({
+    focusInput: focusAfterVoice,
     maxRecordingSeconds,
-    onTranscript: insertText,
+    onTranscript: insertVoiceTranscript,
     onTranscribeAudio
   })
+
+  const cancelDictationRef = useRef(cancelDictation)
+
+  useLayoutEffect(() => {
+    cancelDictationRef.current = cancelDictation
+  }, [cancelDictation])
 
   /** Auto-speak selector: the latest unspoken reply only — a backlog collapses to the newest. */
   const pendingResponse = () => {
@@ -117,17 +182,27 @@ export function useComposerVoice({
   }
 
   const submitVoiceTurn = async (text: string) => {
-    if (busy) {
+    const action = voiceActionStateRef.current
+
+    if (!voiceScopeIsCurrent() || !canSubmitVoiceTurn(action)) {
       return
     }
 
     triggerHaptic('submit')
-    resetBrowseState(sessionId)
-    clearDraft()
-    await onSubmit(text)
+    resetBrowseState(action.sessionId)
+    action.clearDraft()
+    await action.onSubmit(text)
   }
 
-  const wakePausedRef = useRef(false)
+  const interruptVoiceTurn = async () => {
+    if (!voiceScopeIsCurrent()) {
+      return
+    }
+
+    await voiceActionStateRef.current.onInterrupt?.()
+  }
+
+  const wakeVoiceOwnerRef = useRef(Symbol('composer-voice'))
   // Resolves once the in-flight wake.pause round-trip completes (mic released by
   // the wake listener). The conversation awaits this before opening its own mic
   // so the two never contend for the device — on Windows especially, opening the
@@ -135,27 +210,69 @@ export function useComposerVoice({
   // fail and the conversation never starts listening.
   const wakePauseBarrierRef = useRef<Promise<void> | null>(null)
 
+  const pauseWakeForVoice = useCallback(() => {
+    const barrier = acquireWakeForVoice(wakeVoiceOwnerRef.current)
+
+    wakePauseBarrierRef.current = barrier
+
+    return barrier
+  }, [])
+
+  const resumeWakeIfPaused = useCallback(() => {
+    wakePauseBarrierRef.current = null
+    releaseWakeForVoice(wakeVoiceOwnerRef.current)
+  }, [])
+
   const conversation = useVoiceConversation({
     busy,
     consumePendingResponse,
-    enabled: voiceConversationActive,
-    onFatalError: () => setVoiceConversationActive(false),
+    enabled: voiceConversationActive && !disabled,
+    onFatalError: () => {
+      if (voiceScopeIsCurrent()) {
+        setVoiceConversationActive(false)
+      }
+    },
     // Speaking over the model mid-generation interrupts the in-flight turn —
     // the same seam as the Stop button — so the interjection becomes the next
     // turn instead of waiting behind a reply the user already rejected.
-    onInterrupt,
+    onInterrupt: interruptVoiceTurn,
     // A spoken stop command ("stop", "never mind", "goodbye", …) ends the
     // hands-free conversation. Flipping the flag is the authoritative off
     // switch — the enabled=false prop + effect below drive conversation.end()
     // teardown (mic close, wake re-arm).
-    onStopWord: () => setVoiceConversationActive(false),
+    onStopWord: () => {
+      if (voiceScopeIsCurrent()) {
+        setVoiceConversationActive(false)
+      }
+    },
     onSubmit: submitVoiceTurn,
     onTranscribeAudio,
+    ownerRoute,
     pendingResponse: pendingTurnResponse,
-    // Before the conversation opens the mic, wait for any in-flight wake.pause
-    // to finish releasing the capture device (see wakePauseBarrierRef).
-    beforeMicOpen: () => wakePauseBarrierRef.current ?? undefined
+    // Establish the shared pause here as a safety net: inner hook effects run
+    // before this hook's ownership effect, but the mic must still await pause.
+    beforeMicOpen: () => wakePauseBarrierRef.current ?? pauseWakeForVoice()
   })
+
+  const mountedVoiceScopeKeyRef = useRef(submissionKey)
+  const mountedVoiceDisabledRef = useRef(disabled)
+
+  // eslint-disable-next-line no-restricted-syntax -- local lifecycle token, not an atom mirror
+  useEffect(() => {
+    const scopeChanged = mountedVoiceScopeKeyRef.current !== submissionKey
+    const becameDisabled = disabled && !mountedVoiceDisabledRef.current
+
+    mountedVoiceScopeKeyRef.current = submissionKey
+    mountedVoiceDisabledRef.current = disabled
+
+    if (!scopeChanged && !becameDisabled) {
+      return
+    }
+
+    cancelDictationRef.current()
+    setVoiceConversationActive(false)
+    void conversation.end()
+  }, [conversation, disabled, submissionKey])
 
   // eslint-disable-next-line no-restricted-syntax -- ownership token used only by unmount cleanup
   useEffect(() => {
@@ -194,8 +311,11 @@ export function useComposerVoice({
   }, [conversation, disabled, voiceConversationActive])
 
   useEffect(
-    () => onComposerVoiceToggleRequest(toggled => toggled === target && toggleVoiceConversation()),
-    [target, toggleVoiceConversation]
+    () =>
+      surfaceId
+        ? onComposerVoiceToggleRequest({ surfaceId, target }, toggleVoiceConversation)
+        : onComposerVoiceToggleRequest(toggled => toggled === target && toggleVoiceConversation()),
+    [surfaceId, target, toggleVoiceConversation]
   )
 
   useEffect(() => {
@@ -203,37 +323,6 @@ export function useComposerVoice({
       setVoiceConversationActive(true)
     }
   }, [disabled, target, voiceConversationActive, voiceStartRequest])
-
-  const resumeWakeIfPaused = useCallback(() => {
-    if (!wakePausedRef.current) {
-      return
-    }
-
-    wakePausedRef.current = false
-    wakePauseBarrierRef.current = null
-    // Reconcile, don't just resume: the wake word is a persistent setting, so
-    // ending a voice chat must re-arm the listener whenever config says
-    // enabled — including when the raw resume loses the mic-release race.
-    void resumeWakeAfterVoice()
-  }, [])
-
-  // The ref is a request token (did WE issue wake.pause?), not an atom mirror —
-  // it guards resumeWakeIfPaused from resuming a detector another surface owns.
-  const pauseWakeForVoice = useCallback(() => {
-    wakePausedRef.current = true
-
-    const barrier = (async () => {
-      try {
-        await $gateway.get()?.request('wake.pause', {})
-      } catch {
-        // No wake listener / older backend — nothing held the mic.
-      }
-    })()
-
-    wakePauseBarrierRef.current = barrier
-
-    return barrier
-  }, [])
 
   useEffect(() => {
     if (voiceConversationActive) {
@@ -284,6 +373,7 @@ export function useComposerVoice({
     conversationActive: voiceConversationActive,
     failureLabel: t.assistant.thread.readAloudFailed,
     markSpoken: consumePendingResponse,
+    ownerRoute,
     pendingReply: pendingResponse,
     sessionId
   })

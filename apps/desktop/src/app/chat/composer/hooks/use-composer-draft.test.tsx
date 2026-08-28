@@ -2,13 +2,31 @@ import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { clearSessionDraft, type ComposerAttachment, mainComposerScope, stashSessionDraft } from '@/store/composer'
+import {
+  clearSessionDraft,
+  type ComposerAttachment,
+  mainComposerScope,
+  stashSessionDraft,
+  takeSessionDraft
+} from '@/store/composer'
+import { browseBackward, isBrowsingHistory, resetBrowseState } from '@/store/composer-input-history'
 import { $connection } from '@/store/session'
 
 import { useComposerActions } from '../../hooks/use-composer-actions'
 import type { QueueEditState } from '../composer-utils'
-import { type ComposerTarget, getActiveComposer, markActiveComposer } from '../focus'
-import { type ComposerScope, ComposerScopeProvider, MAIN_COMPOSER_SCOPE } from '../scope'
+import {
+  type ComposerTarget,
+  getActiveComposer,
+  markActiveComposer,
+  requestComposerFocus,
+  requestComposerInsert
+} from '../focus'
+import {
+  type ComposerScope,
+  ComposerScopeProvider,
+  ComposerSurfaceProvider,
+  MAIN_COMPOSER_SCOPE
+} from '../scope'
 
 import { useComposerDraft } from './use-composer-draft'
 
@@ -24,13 +42,22 @@ vi.mock('@assistant-ui/react', () => ({
 }))
 
 interface ProbeHarnessProps {
+  actionsDisabled?: boolean
   activeQueueSessionKey: string | null
+  onHook?: (hook: ReturnType<typeof useComposerDraft>) => void
   onLayoutSnapshot: (attachments: ComposerAttachment[]) => void
   sessionId: string
 }
 
-function ProbeHarness({ activeQueueSessionKey, onLayoutSnapshot, sessionId }: ProbeHarnessProps) {
-  useComposerDraft({
+function ProbeHarness({
+  actionsDisabled = false,
+  activeQueueSessionKey,
+  onHook,
+  onLayoutSnapshot,
+  sessionId
+}: ProbeHarnessProps) {
+  const draftHook = useComposerDraft({
+    actionsDisabled,
     activeQueueSessionKey,
     focusKey: null,
     inputDisabled: false,
@@ -44,6 +71,7 @@ function ProbeHarness({ activeQueueSessionKey, onLayoutSnapshot, sessionId }: Pr
   // synchronous read here — the same read ChatBar's `attachments` prop
   // performs at render time — observes the OUTGOING session's attachments.
   useLayoutEffect(() => {
+    onHook?.(draftHook)
     onLayoutSnapshot(mainComposerScope.$attachments.get())
   })
 
@@ -56,8 +84,11 @@ describe('useComposerDraft — attachment scope stays coherent with the committe
     mainComposerScope.clear()
     clearSessionDraft('session-A')
     clearSessionDraft('session-B')
+    resetBrowseState('runtime-A')
+    resetBrowseState('runtime-B')
     delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
     vi.unstubAllGlobals()
+    vi.useRealTimers()
     $connection.set(null)
   })
 
@@ -90,6 +121,88 @@ describe('useComposerDraft — attachment scope stays coherent with the committe
     // By the layout phase the scope must already be B's (empty) — a submit
     // fired the instant B renders must never ship session A's attachment.
     expect(snapshots[0]).toEqual([])
+  })
+
+  it('ignores external insert requests while the route/runtime identities are fenced', () => {
+    vi.useFakeTimers()
+
+    const view = render(
+      <ProbeHarness
+        actionsDisabled
+        activeQueueSessionKey="session-A"
+        onLayoutSnapshot={() => undefined}
+        sessionId="session-A"
+      />
+    )
+
+    mockComposerApi.setText.mockClear()
+
+    act(() => {
+      requestComposerInsert('must not cross sessions', { target: 'main' })
+      vi.runAllTimers()
+    })
+
+    expect(mockComposerApi.setText).not.toHaveBeenCalled()
+
+    view.rerender(
+      <ProbeHarness activeQueueSessionKey="session-A" onLayoutSnapshot={() => undefined} sessionId="session-A" />
+    )
+
+    act(() => {
+      requestComposerInsert('allowed after convergence', { target: 'main' })
+      vi.runAllTimers()
+    })
+
+    expect(mockComposerApi.setText).toHaveBeenCalledWith('allowed after convergence')
+    vi.useRealTimers()
+  })
+
+  it('does not let stale A history browsing suppress B draft persistence', () => {
+    expect(browseBackward('runtime-A', '', ['sent from A'])).toBe('sent from A')
+
+    let draftHook!: ReturnType<typeof useComposerDraft>
+
+    const view = render(
+      <ProbeHarness
+        activeQueueSessionKey="session-A"
+        onHook={hook => {
+          draftHook = hook
+        }}
+        onLayoutSnapshot={() => undefined}
+        sessionId="runtime-A"
+      />
+    )
+
+    view.rerender(
+      <ProbeHarness
+        actionsDisabled
+        activeQueueSessionKey="session-B"
+        onHook={hook => {
+          draftHook = hook
+        }}
+        onLayoutSnapshot={() => undefined}
+        sessionId="runtime-A"
+      />
+    )
+
+    expect(takeSessionDraft('session-B').text).toBe('')
+    draftHook.draftRef.current = 'fast draft in B'
+    expect(isBrowsingHistory('runtime-A')).toBe(false)
+    expect(takeSessionDraft('session-B').text).toBe('')
+
+    view.rerender(
+      <ProbeHarness
+        actionsDisabled
+        activeQueueSessionKey="session-C"
+        onHook={hook => {
+          draftHook = hook
+        }}
+        onLayoutSnapshot={() => undefined}
+        sessionId="runtime-A"
+      />
+    )
+
+    expect(takeSessionDraft('session-B').text).toBe('fast draft in B')
   })
 
   it('applies a delayed image preview when it resolves while its attachment draft is inactive', async () => {
@@ -138,7 +251,12 @@ describe('useComposerDraft — attachment scope stays coherent with the committe
         queueEditRef: { current: null as QueueEditState | null },
         sessionId: activeQueueSessionKey
       })
-      actions = useComposerActions({ activeSessionId: null, currentCwd: '', requestGateway: vi.fn() })
+      actions = useComposerActions({
+        activeSessionId: null,
+        composerScopeKey: activeQueueSessionKey,
+        currentCwd: '',
+        requestGateway: vi.fn()
+      })
 
       return null
     }
@@ -247,6 +365,68 @@ describe('useComposerDraft — draft survives full unmount (Settings navigation,
     expect(mockComposerApi.setText).toHaveBeenCalledWith('unsent thought')
 
     remount.unmount()
+  })
+})
+
+describe('useComposerDraft — surface-exact focus and caret', () => {
+  afterEach(() => {
+    cleanup()
+    document.body.innerHTML = ''
+    markActiveComposer('main')
+    vi.useRealTimers()
+  })
+
+  it('focuses, inserts, and places the caret in only the addressed composer when targets match', () => {
+    vi.useFakeTimers()
+    let first!: ReturnType<typeof useComposerDraft>
+    let second!: ReturnType<typeof useComposerDraft>
+
+    render(
+      <>
+        <ComposerSurfaceProvider value="surface-a">
+          <ProbeHarness
+            activeQueueSessionKey="session-a"
+            onHook={hook => {
+              first = hook
+            }}
+            onLayoutSnapshot={() => undefined}
+            sessionId="session-a"
+          />
+        </ComposerSurfaceProvider>
+        <ComposerSurfaceProvider value="surface-b">
+          <ProbeHarness
+            activeQueueSessionKey="session-b"
+            onHook={hook => {
+              second = hook
+            }}
+            onLayoutSnapshot={() => undefined}
+            sessionId="session-b"
+          />
+        </ComposerSurfaceProvider>
+      </>
+    )
+
+    const firstEditor = document.createElement('div')
+    const secondEditor = document.createElement('div')
+    firstEditor.contentEditable = 'true'
+    secondEditor.contentEditable = 'true'
+    document.body.append(firstEditor, secondEditor)
+    first.editorRef.current = firstEditor
+    second.editorRef.current = secondEditor
+
+    act(() => {
+      requestComposerFocus('main', { surfaceId: 'surface-b', typeChar: 'x' })
+      vi.runAllTimers()
+      requestComposerInsert('inserted exactly once', { surfaceId: 'surface-b', target: 'main' })
+      vi.runAllTimers()
+    })
+
+    expect(first.draftRef.current).toBe('')
+    expect(firstEditor.textContent).toBe('')
+    expect(second.draftRef.current).toContain('x')
+    expect(second.draftRef.current).toContain('inserted exactly once')
+    expect(secondEditor.textContent).toContain('inserted exactly once')
+    expect(secondEditor.contains(window.getSelection()?.anchorNode ?? null)).toBe(true)
   })
 })
 

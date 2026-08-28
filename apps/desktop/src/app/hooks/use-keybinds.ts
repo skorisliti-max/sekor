@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { closeActiveTab } from '@/app/chat/close-tab'
-import { hudTargetSessionId } from '@/app/hud/handoff'
+import { hudTargetSession } from '@/app/hud/handoff'
 import { setTerminalTakeover } from '@/app/right-sidebar/store'
 import { closeActiveTerminal, createTerminal, cycleTerminal } from '@/app/right-sidebar/terminal/terminals'
 import { appViewForPath, isOverlayView } from '@/app/routes'
@@ -252,7 +252,10 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'view.toggleTabStrip': () => void toggleTargetZoneTabStrip(),
     'view.showFiles': showFiles,
     'view.showBrowser': openBrowserTab,
-    'view.toggleHud': () => toggleHud(hudTargetSessionId()),
+    'view.toggleHud': () => {
+      const target = hudTargetSession()
+      toggleHud(target.sessionId, target.ownerRoute)
+    },
     'view.showTerminal': () => togglePaneVisible('terminal'),
     // Create first so the pane's open-effect ensure sees a non-empty set and
     // doesn't also spawn one — net effect is exactly one fresh terminal.
@@ -273,7 +276,10 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     // macOS the menu accelerator owns ⌘W and routes through the same
     // closeActiveTab via IPC (see use-desktop-integrations); this binding is
     // the Win/Linux path where ⌘W reaches the renderer directly.
-    'view.closeTab': () => void closeActiveTab(id => navigate(sessionRoute(id))),
+    'view.closeTab': () =>
+      void closeActiveTab((id, ownerRoute) =>
+        openSession(id, navigate, 'main', { ownerRoute, workspaceMode: 'sessions' })
+      ),
     'view.reopenTab': reopenLastClosedTile,
     'view.findInPage': () => {
       // Suppress on overlay routes so it doesn't collide with overlay-specific

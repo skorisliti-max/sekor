@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { SidebarListRow } from '@/lib/session-date-groups'
+import { sessionRowIdentity } from '@/lib/session-row-identity'
 import type { SessionInfo } from '@/types/hermes'
 
 import {
@@ -78,12 +79,13 @@ describe('rankSessions', () => {
     expect(rankSessions(sessions, [])).toBe(sessions)
   })
 
-  it('applies the active sort key to a lane the flat list never renders', () => {
-    expect(rankSessions(sessions, ['oldest', 'newest', 'middle']).map(s => s.id)).toEqual([
-      'oldest',
-      'newest',
-      'middle'
-    ])
+  it('ranks duplicate raw ids by owner-qualified identity', () => {
+    const ownerA = { connection_id: 'source-a', id: 'shared', profile: 'worker' } as SessionInfo
+    const ownerB = { connection_id: 'source-b', id: 'shared', profile: 'worker' } as SessionInfo
+
+    expect(
+      rankSessions([ownerA, ownerB], [sessionRowIdentity(ownerB), sessionRowIdentity(ownerA)])
+    ).toEqual([ownerB, ownerA])
   })
 })
 
@@ -168,6 +170,23 @@ describe('reorderableRowIds', () => {
   it('lists root session ids in render order, skipping dividers and branches', () => {
     const rows = [session('a'), session('branch', '├─ '), divider('yesterday'), session('b')]
 
-    expect(reorderableRowIds(rows)).toEqual(['a', 'b'])
+    expect(reorderableRowIds(rows)).toEqual(
+      rows.flatMap(row =>
+        row.kind === 'session' && !row.entry.branchStem ? [sessionRowIdentity(row.entry.session)] : []
+      )
+    )
+  })
+
+  it('keeps same-profile duplicate ids from different owners sortable independently', () => {
+    const duplicate = (connection_id: string): SidebarListRow => ({
+      entry: { session: { connection_id, id: 'shared', profile: 'worker' } as SessionInfo },
+      kind: 'session'
+    })
+
+    const rows = [duplicate('source-a'), duplicate('source-b')]
+    const rowIds = reorderableRowIds(rows)
+
+    expect(rowIds).toHaveLength(2)
+    expect(new Set(rowIds).size).toBe(2)
   })
 })

@@ -1,5 +1,5 @@
 import type { Unstable_TriggerAdapter, Unstable_TriggerItem } from '@assistant-ui/core'
-import { type MutableRefObject, type RefObject, useCallback, useEffect, useRef, useState } from 'react'
+import { type MutableRefObject, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { hermesDirectiveFormatter } from '@/components/assistant-ui/directive-text'
 import { desktopSlashCommandArgumentMode } from '@/lib/desktop-slash-commands'
@@ -23,6 +23,8 @@ import {
   slashChipElement
 } from '../rich-editor'
 import { detectTrigger, textBeforeCaret, type TriggerState } from '../text-utils'
+
+import { useCommittedActionScope } from './use-committed-action-scope'
 
 /**
  * Rebuild-from-text fallback for carets the range walk can't anchor (a
@@ -91,6 +93,7 @@ interface CompletionSource {
 }
 
 interface UseComposerTriggerOptions {
+  actionsDisabled?: boolean
   at: CompletionSource
   draftRef: MutableRefObject<string>
   editorRef: RefObject<HTMLDivElement | null>
@@ -99,6 +102,7 @@ interface UseComposerTriggerOptions {
   /** Bank the pre-commit state so a popover pick is a single undo step. */
   recordUndoPoint?: () => void
   requestMainFocus: () => void
+  scopeKey?: string | null
   setComposerText: (text: string) => void
   slash: CompletionSource
 }
@@ -113,12 +117,14 @@ interface UseComposerTriggerOptions {
  * subsequent keyup skips its refresh.
  */
 export function useComposerTrigger({
+  actionsDisabled = false,
   at,
   draftRef,
   editorRef,
   emoji,
   recordUndoPoint,
   requestMainFocus,
+  scopeKey = null,
   setComposerText,
   slash
 }: UseComposerTriggerOptions) {
@@ -130,6 +136,8 @@ export function useComposerTrigger({
   // without stealing prose from everyone who never touched the arrows.
   const [triggerActiveExplicit, setTriggerActiveExplicit] = useState(false)
   const [triggerItems, setTriggerItems] = useState<readonly Unstable_TriggerItem[]>([])
+  const actionIsCurrent = useCommittedActionScope(scopeKey, actionsDisabled)
+
   // Set synchronously in keydown when the open trigger popover consumes a
   // navigation/control key (Arrow/Enter/Tab/Escape). The subsequent keyup must
   // NOT run refreshTrigger for that keypress: it never edits text, and for
@@ -144,7 +152,17 @@ export function useComposerTrigger({
     setTriggerActiveExplicit(false)
   }, [])
 
+  useLayoutEffect(() => {
+    setTrigger(null)
+    setTriggerItems([])
+    resetTriggerActive()
+  }, [resetTriggerActive, scopeKey])
+
   const refreshTrigger = useCallback(() => {
+    if (!actionIsCurrent()) {
+      return
+    }
+
     const editor = editorRef.current
 
     if (!editor) {
@@ -192,7 +210,7 @@ export function useComposerTrigger({
     if (detected?.kind !== trigger?.kind || detected?.query !== trigger?.query) {
       resetTriggerActive()
     }
-  }, [editorRef, resetTriggerActive, trigger])
+  }, [actionIsCurrent, editorRef, resetTriggerActive, trigger])
 
   const triggerAdapter: Unstable_TriggerAdapter | null =
     trigger?.kind === '@'
@@ -248,6 +266,10 @@ export function useComposerTrigger({
 
   /** Step the highlight, marking it as the user's own deliberate pick. */
   const moveTriggerActive = (delta: number) => {
+    if (!actionIsCurrent()) {
+      return
+    }
+
     setTriggerActiveExplicit(true)
     setTriggerActive(idx => (idx + delta + triggerItems.length) % triggerItems.length)
   }
@@ -261,7 +283,7 @@ export function useComposerTrigger({
   // backend completer drops exact matches). Reuses the chip path via a
   // synthetic item whose serialized form is the verbatim text.
   const commitTypedSlashDirective = (): boolean => {
-    if (trigger?.kind !== '/') {
+    if (!actionIsCurrent() || trigger?.kind !== '/') {
       return false
     }
 
@@ -292,6 +314,10 @@ export function useComposerTrigger({
   }
 
   const replaceTriggerWithChip = (item: Unstable_TriggerItem, options?: { descend?: boolean }) => {
+    if (!actionIsCurrent()) {
+      return
+    }
+
     const editor = editorRef.current
 
     if (!editor || !trigger) {
@@ -421,7 +447,7 @@ export function useComposerTrigger({
   const ascendTriggerPath = () => {
     const editor = editorRef.current
 
-    if (!editor || trigger?.kind !== '@') {
+    if (!actionIsCurrent() || !editor || trigger?.kind !== '@') {
       return false
     }
 
