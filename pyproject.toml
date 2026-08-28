@@ -173,6 +173,9 @@ dependencies = [
 # Native Anthropic provider — only needed when provider=anthropic (not via
 # OpenRouter or other aggregators).
 anthropic = ["anthropic==0.87.0"]  # CVE-2026-34450, CVE-2026-34452
+# Claude via the official Agent SDK (subscription OAuth) — only needed when
+# provider=claude-agent-sdk. The SDK bundles/locates the Claude Code CLI.
+claude-agent-sdk = ["claude-agent-sdk==0.2.144", "mcp==2.0.0", "httpx2==2.7.0", "starlette==1.3.1"]  # SDK >=0.2.140 accepts mcp 2.x; pin mcp with the [mcp] extra so every extra combination resolves (#65982)
 # Web search backends — each only loaded when the user picks it as their
 # search provider (configured via `hermes tools` or config.yaml).
 exa = ["exa-py==2.10.2"]
@@ -420,7 +423,7 @@ exclude-newer = "14 days"
 # cutoff can still brick installs. Exempting exact pins is pure brick-risk
 # removal at no supply-chain cost. Guarded by
 # tests/test_packaging_metadata.py::test_build_system_requires_exempt_from_exclude_newer.
-exclude-newer-package = { vercel = false, nemo-relay = false, huggingface_hub = false, h2 = false, aiohttp = false, cryptography = false, defusedxml = false, python-olm = false, unpaddedbase64 = false, setuptools = false, pillow = false, mcp = false }
+exclude-newer-package = { vercel = false, nemo-relay = false, huggingface_hub = false, h2 = false, aiohttp = false, cryptography = false, defusedxml = false, python-olm = false, unpaddedbase64 = false, setuptools = false, pillow = false, mcp = false, claude-agent-sdk = false }
 
 [tool.setuptools]
 # Top-level single-file modules (not packages). Without this, uv2nix's
