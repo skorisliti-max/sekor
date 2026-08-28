@@ -104,7 +104,7 @@ function load(turnScript = () => '(pass)') {
     .replace(/^import .* from 'react\/jsx-runtime'\r?\n/m, '')
     .replace('export default {', 'globalThis.plugin = {')
     .concat(
-      '\nglobalThis.__ga = { sendToGroupChat, recordGroupActivity, currentGroupActivity, groupActivityLabel, updateGroupChat, $groupChats, $groupActivity, $botAttention, GROUP_ACTIVITY_LIMIT };\n'
+      '\nglobalThis.__ga = { sendToGroupChat, recordGroupActivity, currentGroupActivity, activeGroupMemberKeys, groupActivityLabel, updateGroupChat, $groupChats, $groupActivity, $botAttention, GROUP_ACTIVITY_LIMIT };\n'
     )
   vm.runInNewContext(source, context, { filename: 'plugin.js' })
   const storageWrites = new Map()
@@ -116,6 +116,24 @@ function load(turnScript = () => '(pass)') {
 }
 
 const MEMBERS = [{ name: 'research', title: '' }, { name: 'builder', title: '' }, { name: 'ops', title: 'The Ops' }]
+
+test('activeGroupMemberKeys maps the room turn to the live source-qualified roster row', () => {
+  const gc = load()
+  const bot = {
+    name: 'research',
+    connectionId: 'local',
+    ui_meta: { 'hermes-bots': { groups: ['Room'] } }
+  }
+  const rooms = {
+    Room: {
+      members: [{ name: 'research', connectionId: 'local' }],
+      running: true,
+      turn: 'research'
+    }
+  }
+
+  assert.deepEqual([...gc.activeGroupMemberKeys(rooms, [bot], { research: { groups: ['Room'] } })], ['local::research'])
+})
 
 async function drain(gc, group) {
   for (let i = 0; i < 200 && (gc.$groupChats.get()[group] || {}).running; i++) {
